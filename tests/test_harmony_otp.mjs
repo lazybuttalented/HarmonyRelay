@@ -9,7 +9,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const etsPath = path.join(repoRoot, 'harmonyos/entry/src/main/ets/model/OtpParser.ets');
 const fixturePath = path.join(__dirname, 'otp_cases.json');
 
-const tsSrc = fs.readFileSync(etsPath, 'utf8');
+const tsSrc = fs.readFileSync(etsPath, 'utf8').replace(/\r\n/g, '\n');
 const jsSrc =
   tsSrc
     .replace(/export interface[\s\S]*?\n\}\n/, '')
