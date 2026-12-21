@@ -32,6 +32,9 @@ jobs:
           $env:PYTHONPATH = (Get-Location).Path
           .\.venv\Scripts\python.exe tests\test_otp_and_api.py
 
+      - name: Verify HarmonyOS OTP parser parity
+        run: node tests/test_harmony_otp.mjs
+
       - name: Build single-file HarmonyRelay.exe
         working-directory: windows
         run: |

@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "harmony-relay-windows"
 version = "1.0.0"
@@ -16,3 +20,7 @@ dependencies = [
 build = [
     "pyinstaller>=6.10.0",
 ]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
