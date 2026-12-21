@@ -1,0 +1,41 @@
+# Python & virtualenv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# PyInstaller & packaging outputs
+windows/build/
+windows/dist/
+dist/
+build/
+*.log
+
+# HarmonyOS / DevEco Studio build & local signing artifacts
+harmonyos/.hvigor/
+harmonyos/.idea/
+harmonyos/oh_modules/
+harmonyos/entry/build/
+harmonyos/entry/oh_modules/
+harmonyos/local.properties
+*.hap
+*.app
+*.hsp
+*.har
+*.cer
+*.p12
+*.p7b
+*.csr
+*.jks
+*.keystore
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak

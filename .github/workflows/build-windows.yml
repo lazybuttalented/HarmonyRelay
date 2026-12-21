@@ -1,0 +1,46 @@
+name: Build Windows Single-File EXE
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & PyInstaller
+        working-directory: windows
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install ".[build]"
+
+      - name: Run unit tests
+        working-directory: windows
+        run: |
+          $env:PYTHONPATH = (Get-Location).Path
+          .\.venv\Scripts\python.exe tests\test_otp_and_api.py
+
+      - name: Build single-file HarmonyRelay.exe
+        working-directory: windows
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_exe.ps1
+
+      - name: Upload HarmonyRelay.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HarmonyRelay-Windows-x64
+          path: |
+            windows/dist/HarmonyRelay.exe
+            windows/dist/SHA256SUMS.txt

@@ -1,0 +1,6 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "HarmonyRelay HarmonyOS NEXT companion app (OTP filter + SuperHub LAN relay)",
+  "dependencies": {},
+  "devDependencies": {}
+}

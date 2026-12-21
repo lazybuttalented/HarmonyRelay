@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "HarmonyRelay OTP & SuperHub LAN Relay"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "HarmonyRelay"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "HarmonyRelay"
+    }
+  ]
+}
