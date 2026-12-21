@@ -220,7 +220,7 @@ class MainWindow(QMainWindow):
         self.footer_bar.setFixedHeight(32)
         fl = QHBoxLayout(self.footer_bar)
         fl.setContentsMargins(20, 0, 20, 0)
-        self.log_label = QLabel("就绪：关闭窗口后在托盘静默运行，新验证码以底部毛玻璃胶囊弹出")
+        self.log_label = QLabel("就绪：关闭窗口后在托盘静默运行，新验证码以底部胶囊弹出")
         self.log_label.setStyleSheet("font-size: 11.5px; color: #9B948A;")
         fl.addWidget(self.log_label)
         fl.addStretch(1)
@@ -426,7 +426,7 @@ class MainWindow(QMainWindow):
 
         hd = QLabel(
             "填写手机开发者选项中「无线调试」的 IP 和端口，建立局域网 HDC 连接后，\n"
-            "即使清掉手机后台，新验证码仍会自动弹出底部毛玻璃胶囊。"
+            "即使清掉手机后台，新验证码仍会自动弹出底部胶囊。"
         )
         hd.setWordWrap(True)
         hd.setStyleSheet("color: #6B655D; font-size: 12.5px;")
@@ -473,7 +473,7 @@ class MainWindow(QMainWindow):
         t_col.setSpacing(2)
         tl1 = QLabel("外观主题")
         tl1.setStyleSheet("font-weight: 600;")
-        tl2 = QLabel("切换温暖米白浅色模式或柔和炭黑深色模式（同步作用于毛玻璃胶囊）")
+        tl2 = QLabel("切换温暖米白浅色模式或柔和炭黑深色模式（同步作用于底部胶囊）")
         tl2.setStyleSheet("color: #9B948A; font-size: 11.5px;")
         t_col.addWidget(tl1)
         t_col.addWidget(tl2)
@@ -727,7 +727,7 @@ class MainWindow(QMainWindow):
         self._clear_layout(self.otp_cards_layout)
         otps = self.store.list_otps()
         if not otps:
-            empty = QLabel("暂无验证码记录\n收到新短信验证码时会自动弹出底部毛玻璃胶囊")
+            empty = QLabel("暂无验证码记录\n收到新短信验证码时会自动弹出底部胶囊")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet(f"color: {self.theme.text_muted}; padding: 56px 12px;")
             self.otp_cards_layout.addWidget(empty)

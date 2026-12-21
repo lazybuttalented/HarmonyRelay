@@ -5,8 +5,9 @@
 <h1 align="center">HarmonyRelay</h1>
 
 <p align="center">
-  <strong>纯血鸿蒙（HarmonyOS NEXT）↔ Windows 家庭局域网验证码毛玻璃胶囊 &amp; 双向超级中转站</strong>
+  <strong>鸿蒙（HarmonyOS NEXT）↔ Windows 家庭局域网验证码助手 &amp; 双向超级中转站</strong>
 </p>
+
 
 <p align="center">
   <a href="https://github.com/lazybuttalented/HarmonyRelay/actions/workflows/build-windows.yml"><img src="https://github.com/lazybuttalented/HarmonyRelay/actions/workflows/build-windows.yml/badge.svg" alt="Build Windows EXE"></a>
@@ -17,11 +18,11 @@
 
 ---
 
-**HarmonyRelay** 是一款面向 **纯血鸿蒙（HarmonyOS NEXT API 12+）** 与 **任意品牌 Windows 10/11 电脑** 的家庭局域网协同工具——**零云端服务器、无需华为电脑管家、不依赖第三方中转账号**。
+**HarmonyRelay** 是一款面向 **鸿蒙系统（HarmonyOS NEXT API 12+）** 与 **任意品牌 Windows 10/11 电脑** 的家庭局域网协同工具——**零云端服务器、无需华为电脑管家、不依赖第三方中转账号**。
 
-当手机收到验证码或传回图片/文件时，电脑端会在**鼠标当前所在的显示器底部**弹出极简的 **Windows Acrylic 毛玻璃胶囊**，点一下即复制，传文件即达即用。
+当手机收到验证码或传回图片/文件时，电脑端会在**鼠标当前所在的显示器底部**弹出胶囊提示，点一下即复制，传文件即达即用。
 
-![HarmonyRelay 毛玻璃胶囊展示](docs/screenshots/win-capsules.png)
+![HarmonyRelay 底部胶囊展示](docs/screenshots/win-capsules.png)
 
 ![HarmonyRelay Windows 中转站浅色界面](docs/screenshots/win-hub-light.png)
 
@@ -41,27 +42,24 @@
 ## 核心特性
 
 ### Windows 桌面端（`PySide6` + `FastAPI`）
-- **验证码毛玻璃胶囊**：仅展示 `发送方 | 验证码数字`，自动跟随**鼠标当前所在的屏幕**底部弹出；点击即复制到剪贴板并在 **1.5 秒后自动收起**。普通非验证码短信留在手机端，超过 1 分钟的历史旧短信和 24 小时内重复验证码自动过滤。
-- **图片 / 文件毛玻璃胶囊**：
+- **验证码弹出胶囊**：仅展示 `发送方 | 验证码数字`，自动跟随**鼠标当前所在的屏幕**底部弹出；点击即复制到剪贴板并在 **1.5 秒后自动收起**。普通非验证码短信留在手机端，超过 1 分钟的历史旧短信和 24 小时内重复验证码自动过滤。
+- **图片 / 文件弹出胶囊**：
   - **单击图片文件名**：全屏快速预览（点击图片或空白处 / 按 `Esc`、`空格` 立即收起）。
   - **双击任意文件名**（视频、PDF、图片、压缩包等）：直接调用 **Windows 默认程序**打开，无需再进文件夹翻找。
-  - **极简圆形图标按钮**（带同色系悬停提示）：**复制为真实 Windows 文件对象（`CF_HDROP`）**（可直接粘贴进微信、资源管理器、浏览器上传框，而不是位图或路径文本）、**另存为**、**打开所在目录并选中**。
+  - **快捷按钮**：**复制为真实 Windows 文件对象（`CF_HDROP`）**（可直接粘贴进微信、资源管理器、浏览器上传框，而不是位图或路径文本）、**另存为**、**打开所在目录并选中**。
 - **双向超级中转站**：电脑端拖拽或粘贴文本/图片/文件即可同步到手机；接收的文件保存目录可在「设置」中自定义。
-- **暖色调极简设计 & 静默驻留**：内置浅色羊皮纸（`#FAF9F5`）与深色暖炭灰（`#191917`）双主题，支持开机静默启动到系统托盘（`--minimized`）与单实例防重复打开。
+- **后台静默驻留**：支持深色/浅色主题切换、开机静默启动到系统托盘（`--minimized`）与单实例防重复打开。
 - **家庭局域网安全隔离**：服务端强制校验 RFC1918 私网 IP（公网请求直接 `403`），所有接口均需通过本地随机生成的 `X-Relay-Token` 鉴权。
 
 ### 鸿蒙原生 App（`ArkTS` / `ArkUI`）
-- **原生 4 标签沉浸式界面**：底部提供 **验证码 / 中转站 / 配对 / 设置** 四个独立标签页，完整适配状态栏与底部导航条避让区。
-- **零开发者模式即可使用的全部常规功能**：
-  - 系统级安全控件 **`PasteButton`** 一键识别并转发验证码（自动过滤普通剪贴板文本）。
-  - 支持与鸿蒙 **超级中转站** 双向拖拽（`onDrop` 拖入 / 长按卡片 `onDragStart` 拖出 / `DATA_HUB` 写入），并注册系统 **分享菜单**（`ohos.want.action.sendData`）。
-  - 图片内联缩略图预览、点击全屏放大，支持 **`SaveButton`** 一键无弹窗直存系统相册。
-  - 电脑传来的视频或文档在手机端**点击文件名即可调用其他已安装 App 打开**（`ohos.want.action.viewData`）。
-  - 集成 **`ScanKit`** 扫码配对，一扫即连电脑。
-- **免安装手机网页桥**：如果暂时不想编译安装 `.hap`，直接用手机浏览器扫电脑端「配对」二维码，即可通过内置局域网网页使用中转站与验证码推送。
+- **一键转发验证码**：通过系统 `PasteButton` 一键识别并转发验证码，自动过滤普通剪贴板文本。
+- **超级中转站 & 系统分享**：支持与鸿蒙超级中转站双向拖拽（`onDrop` 拖入 / 长按卡片 `onDragStart` 拖出 / `DATA_HUB` 写入），并注册系统分享菜单（`ohos.want.action.sendData`）。
+- **图片预览 & 存相册**：支持缩略图预览与点击全屏查看，点击 `SaveButton` 一键直存系统相册。
+- **视频 / 文档外部打开**：电脑传来的视频或文档点击文件名即可调用手机已安装 App 打开（`ohos.want.action.viewData`）。
+- **扫码配对 & 网页桥**：集成 `ScanKit` 一扫即连电脑；不想编译安装 `.hap` 时，也可用手机浏览器直接扫码使用内置局域网网页版。
 
 ### 可选进阶模式：Wi-Fi HDC 后台全自动捕获验证码
-由于纯血鸿蒙正式版的安全沙箱限制，普通第三方 App 无法在后台静默读取短信或划掉后台后常驻。如果你希望**即使清空手机后台，新验证码仍能全自动弹出 Windows 胶囊**：
+由于鸿蒙系统的安全沙箱限制，普通第三方 App 无法在后台静默读取短信或划掉后台后常驻。如果你希望**即使清空手机后台，新验证码仍能全自动弹出 Windows 胶囊**：
 - 在手机「开发者选项」开启 **无线调试**，将 `IP:端口` 填入电脑端「配对」页连接 Wi-Fi HDC；
 - Windows 端将通过极轻量的局域网 `hdc hilog` 事件流监听新短信事件，自动提取并弹出最新验证码。
 
@@ -83,8 +81,8 @@ flowchart LR
 
     subgraph PC["Windows 10 / 11 电脑端"]
         HUB["主窗口 & 系统托盘\n(PySide6 · 浅色/深色主题)"]
-        OTP_CAP["验证码毛玻璃胶囊\n(跟随鼠标所在屏 · 点击 1.5s 收起)"]
-        FILE_CAP["文件/图片毛玻璃胶囊\n(单击预览 / 双击打开 / 文件对象复制)"]
+        OTP_CAP["验证码胶囊\n(跟随鼠标所在屏 · 点击 1.5s 收起)"]
+        FILE_CAP["文件/图片胶囊\n(单击预览 / 双击打开 / 文件对象复制)"]
     end
 
     APP -- "HTTP + Token" --> API
@@ -162,9 +160,9 @@ HarmonyRelay/
 │   ├── entry/src/main/
 │   │   ├── module.json5         # 网络权限与系统分享菜单声明
 │   │   └── ets/
-│   │       ├── entryability/    # 全屏沉浸式窗口与系统分享接收
+│   │       ├── entryability/    # 应用入口与系统分享接收
 │   │       ├── model/           # OtpParser 与 RelayClient
-│   │       └── pages/Index.ets  # 4 标签原生 ArkUI 主界面
+│   │       └── pages/Index.ets  # ArkUI 主界面
 │   └── build-profile.json5      # 脱敏构建配置（不含个人证书与密钥）
 ├── docs/
 │   ├── assets/logo.png

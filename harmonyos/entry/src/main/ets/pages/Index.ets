@@ -516,7 +516,7 @@ struct Index {
             .fontWeight(FontWeight.Bold)
             .fontColor('#141413')
 
-          Text('收到短信点击系统「复制验证码」后，轻点下方按钮即可在 Windows 底部弹出毛玻璃胶囊；普通信息会自动过滤留在手机。')
+          Text('收到短信点击系统「复制验证码」后，轻点下方按钮即可在 Windows 底部弹出胶囊；普通信息会自动过滤留在手机。')
             .fontSize(12.5)
             .fontColor('#6B655D')
             .lineHeight(19)
