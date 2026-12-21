@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 Intelligent Chinese/English SMS verification code (OTP) parser.
-Strictly filters out normal messages, phone numbers, dates, and money amounts;
-only extracts genuine verification codes.
+Strictly filters out normal messages, order IDs, years, phone numbers, dates, and money amounts;
+only extracts digits syntactically bound to a verification-code cue (no loose arbitrary-number fallback).
+Rules are mirrored 1:1 in harmonyos/entry/src/main/ets/model/OtpParser.ets and verified via tests/otp_cases.json.
 """
 
 from __future__ import annotations
@@ -33,7 +34,12 @@ OTP_KEYWORDS = (
 )
 
 # Negative contexts around numbers that indicate NOT an OTP
-_NON_OTP_SUFFIX = re.compile(r"^\s*(?:元|块|人民币|美元|USD|RMB|年|月|日|号|时|分|秒|%|折|GB|MB|KB|条|次|分钟|小时)")
+_NON_OTP_PREFIX = re.compile(
+    r"(?:订单号|订单|单号|编号|流水号|运单号|快递单号|尾号|手机号|手机|电话|客服|热线|金额|消费|支出|收入|余额|第|满|减|￥|\$)\s*[:：#]?\s*$"
+)
+_NON_OTP_SUFFIX = re.compile(
+    r"^\s*(?:元|块|人民币|美元|USD|RMB|年|月|日|号|时|分|秒|%|折|GB|MB|KB|条|次|分钟|小时|期|份|件)"
+)
 _PHONE_LIKE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
 _SIGN_BRACKET = re.compile(r"【([^【】]{1,24})】|\[([^\[\]]{1,24})\]")
@@ -43,29 +49,32 @@ _BANNER_SENDER = re.compile(r"^\s*([^\s|,，:：]{1,18})\s*\|\s*(?:验证码|短
 _STALE_MINUTES = re.compile(r"(?<!\d)(\d+)\s*分钟前")
 _STALE_OTHER = re.compile(r"(?:\d+\s*小时前|昨天|前天|\d+天前|\d{1,2}月\d{1,2}日|\d{4}[年/-]\d{1,2})")
 
-# High-confidence patterns with keyword adjacent to code
+# High-confidence syntactic patterns only — never cross sentence punctuation or grab arbitrary digits
 _PATTERNS = [
-    # e.g. 验证码：123456 / 验证码为 884210 / 您的动态码是：4829
+    # CN forward: 验证码：123456 / 验证码为 884210 / 您的动态码是4829 / 验证码【123456】
     re.compile(
-        r"(?:验证码|校验码|动态码|动态密码|确认码|安全码|登录码|短信码|口令)"
-        r"[^0-9A-Za-z\n]{0,12}([0-9]{4,8})(?![0-9])",
+        r"(?:验证码|校验码|动态码|动态密码|确认码|安全码|登录码|短信码|一次性密码|口令)"
+        r"[\s:：为是()（）\[\]【】「」《》\"“”'\-—]{0,8}([0-9]{4,8})(?![0-9])",
         re.IGNORECASE,
     ),
-    # e.g. 123456 是您的验证码 / 884210（登录验证码）
+    # CN reverse: 123456 是您的微信登录验证码 / 884210（登录验证码）
     re.compile(
-        r"(?<![0-9])([0-9]{4,8})[^0-9A-Za-z\n]{0,10}"
-        r"(?:是您的|为您|为本次|用于|（|\()?(?:登录|注册|验证|校验|动态|安全|短信)?(?:验证码|校验码|动态码|安全码)",
+        r"(?<![0-9])([0-9]{4,8})[\s（(\[【]{0,3}"
+        r"(?:(?:是您的|为您|为本次|是本次|用于)[^\s,，。！!？?；;0-9\n]{0,8}|"
+        r"(?:登录|注册|验证|校验|动态|安全|短信|本次|手机)?)"
+        r"(?:验证码|校验码|动态码|安全码|确认码)",
         re.IGNORECASE,
     ),
-    # English: verification code is 123456 / OTP: 482910
+    # English forward: verification code is 123456 / OTP: 482910 / passcode - 510927
     re.compile(
-        r"(?:verification\s*code|verify\s*code|security\s*code|passcode|auth\s*code|login\s*code|otp)"
-        r"[^0-9A-Za-z\n]{0,12}([0-9]{4,8})(?![0-9])",
+        r"(?:verification\s*code|verify\s*code|security\s*code|passcode|auth\s*code|login\s*code|one-time\s*password|otp)"
+        r"(?:\s*(?:is|:|-|#|–|—)\s*|\s+)([0-9]{4,8})(?![0-9])",
         re.IGNORECASE,
     ),
-    # English reverse: 123456 is your verification code
+    # English reverse: 123456 is your GitHub verification code
     re.compile(
-        r"(?<![0-9])([0-9]{4,8})\s+is\s+your\s+(?:verification|verify|security|login|one-time)\s*(?:code|password)",
+        r"(?<![0-9])([0-9]{4,8})\s+is\s+your\s+(?:[A-Za-z0-9_-]+\s+){0,2}"
+        r"(?:verification|verify|security|login|one-time)\s*(?:code|password)",
         re.IGNORECASE,
     ),
     # HarmonyOS notification banner button text: 复制验证码 123456 / 复制 123456
@@ -115,7 +124,7 @@ def is_stale_message_text(text: str, max_age_minutes: int = 1) -> bool:
 def extract_otp(text: str, allow_bare_code: bool = False) -> Optional[OtpResult]:
     """
     Parse text and return OtpResult only if it contains a genuine verification code.
-    Normal non-OTP messages return None.
+    Normal non-OTP messages, order reminders, and security notices return None.
     """
     if not text:
         return None
@@ -140,10 +149,15 @@ def extract_otp(text: str, allow_bare_code: bool = False) -> Optional[OtpResult]
     for pattern in _PATTERNS:
         for match in pattern.finditer(sanitized):
             code = match.group(1)
-            after = sanitized[match.end(1) : match.end(1) + 8]
+            start = match.start(1)
+            end = match.end(1)
+            before = sanitized[max(0, start - 12) : start]
+            after = sanitized[end : end + 8]
+            if _NON_OTP_PREFIX.search(before):
+                continue
             if _NON_OTP_SUFFIX.match(after):
                 continue
-            # Filter obvious calendar years like 2026
+            # Filter obvious calendar years like 2026年 / 2026-12
             if len(code) == 4 and code.startswith(("19", "20")) and after.startswith(("年", "-", "/")):
                 continue
             return OtpResult(
@@ -151,19 +165,5 @@ def extract_otp(text: str, allow_bare_code: bool = False) -> Optional[OtpResult]
                 sender=extract_sender(cleaned),
                 raw_text=cleaned,
             )
-
-    # Fallback: message explicitly mentions OTP keyword, pick first standalone 4-8 digit number
-    for match in re.finditer(r"(?<![0-9])([0-9]{4,8})(?![0-9])", sanitized):
-        code = match.group(1)
-        after = sanitized[match.end(1) : match.end(1) + 8]
-        if _NON_OTP_SUFFIX.match(after):
-            continue
-        if len(code) == 4 and code.startswith(("19", "20")):
-            continue
-        return OtpResult(
-            code=code,
-            sender=extract_sender(cleaned),
-            raw_text=cleaned,
-        )
 
     return None

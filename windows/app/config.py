@@ -105,12 +105,19 @@ class AppConfig:
                 valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
                 filtered = {k: v for k, v in raw.items() if k in valid_keys}
                 cfg = cls(**filtered)
+                changed = False
+                # Never allow an empty/whitespace token from a corrupted config
+                if not (cfg.token or "").strip():
+                    cfg.token = secrets.token_hex(4).upper()
+                    changed = True
                 # Auto-fill detected hdc if previously unset
                 if not cfg.hdc_path or cfg.hdc_path == "hdc":
                     detected = detect_default_hdc()
                     if detected != "hdc":
                         cfg.hdc_path = detected
-                        cfg.save()
+                        changed = True
+                if changed:
+                    cfg.save()
                 return cfg
             except Exception:
                 pass

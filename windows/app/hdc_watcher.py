@@ -8,8 +8,10 @@ filters strictly for genuine OTP verification codes, and notifies the Windows po
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -37,6 +39,32 @@ _SMS_TRIGGER_TOKENS = (
 )
 
 
+_HILOG_TS_RE = re.compile(r"^\s*(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?")
+
+
+def parse_hilog_timestamp(line: str, now_ts: Optional[float] = None) -> Optional[float]:
+    """
+    Parse OpenHarmony/HarmonyOS HiLog line timestamp ('MM-DD HH:MM:SS.mmm') into local epoch seconds.
+    Handles year rollover (e.g. Dec 31 -> Jan 1) cleanly without clearing the device's global HiLog buffer.
+    """
+    m = _HILOG_TS_RE.match(line)
+    if not m:
+        return None
+    ref = datetime.datetime.fromtimestamp(now_ts if now_ts is not None else time.time())
+    month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 6))
+    frac = m.group(6) or "0"
+    micro = int(frac.ljust(6, "0")[:6])
+    for year_delta in (0, -1, 1):
+        try:
+            dt = datetime.datetime(ref.year + year_delta, month, day, hour, minute, second, micro)
+        except ValueError:
+            continue
+        ts = dt.timestamp()
+        if abs(ts - ref.timestamp()) <= 180 * 86400:
+            return ts
+    return None
+
+
 class HdcOtpWatcher:
     def __init__(
         self,
@@ -55,6 +83,8 @@ class HdcOtpWatcher:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._hilog_proc: Optional[subprocess.Popen] = None
+        self._pending_timer: Optional[threading.Timer] = None
+        self._timer_lock = threading.Lock()
         self._seen_codes: dict[str, float] = self._load_seen_codes()
         self._last_scan_ts: float = 0.0
         self._scan_lock = threading.Lock()
@@ -216,18 +246,54 @@ class HdcOtpWatcher:
             except OSError:
                 pass
 
+    def _is_auto_watch_active(self) -> bool:
+        return (
+            not self._stop_event.is_set()
+            and self.config.enabled
+            and self.config.hdc_watcher_enabled
+        )
+
+    def _cancel_pending_timer(self) -> None:
+        with self._timer_lock:
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+                self._pending_timer = None
+
+    def _schedule_delayed_scan(self, delay_sec: float = 0.7) -> None:
+        if not self._is_auto_watch_active():
+            return
+        with self._timer_lock:
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+            timer = threading.Timer(delay_sec, self._run_delayed_scan)
+            timer.daemon = True
+            self._pending_timer = timer
+            timer.start()
+
+    def _run_delayed_scan(self) -> None:
+        if not self._is_auto_watch_active():
+            return
+        self.scan_screen_for_otp(source="hdc_wifi", dedupe=True, require_fresh=True, check_enabled=True)
+
     def scan_screen_for_otp(
         self,
         source: str = "hdc_wifi",
         dedupe: bool = True,
         require_fresh: bool = True,
+        check_enabled: bool = True,
     ) -> Optional[OtpRecord]:
         """Non-intrusively scan current visible screen / notification banner for a fresh verification code."""
+        if check_enabled and not self._is_auto_watch_active():
+            return None
         with self._scan_lock:
+            if check_enabled and not self._is_auto_watch_active():
+                return None
             target = self.active_target or self.resolve_target()
             if not target:
                 return None
             texts = self._dump_ui_texts(target)
+            if check_enabled and not self._is_auto_watch_active():
+                return None
             for text in texts:
                 if require_fresh and is_stale_message_text(text, max_age_minutes=1):
                     continue
@@ -235,6 +301,9 @@ class HdcOtpWatcher:
                 if parsed:
                     if dedupe and self._is_seen(parsed.code):
                         continue
+                    # Re-check pause state right before committing & firing popup
+                    if check_enabled and not self._is_auto_watch_active():
+                        return None
                     self._mark_seen(parsed.code)
                     rec = self.store.add_otp(
                         code=parsed.code,
@@ -252,12 +321,16 @@ class HdcOtpWatcher:
         target = self.active_target or self.resolve_target()
         if not target:
             return False, "未检测到已连接的鸿蒙设备（请先连接 USB 或局域网 Wi-Fi 无线调试）"
-        rec = self.scan_screen_for_otp(source="manual_pull", dedupe=False, require_fresh=False)
+        rec = self.scan_screen_for_otp(
+            source="manual_pull", dedupe=False, require_fresh=False, check_enabled=False
+        )
         if rec:
             return True, f"已捕获验证码：{rec.code}（{rec.sender}）"
         self._run_hdc(["shell", "aa", "start", "-b", "com.ohos.mms", "-a", "com.ohos.mms.MainAbility"], target=target, timeout=10)
         time.sleep(1.2)
-        rec = self.scan_screen_for_otp(source="manual_pull", dedupe=False, require_fresh=False)
+        rec = self.scan_screen_for_otp(
+            source="manual_pull", dedupe=False, require_fresh=False, check_enabled=False
+        )
         if rec:
             return True, f"已从短信列表读取验证码：{rec.code}（{rec.sender}）"
         return False, "当前短信顶部未检测到验证码（普通短信已自动过滤）"
@@ -284,9 +357,9 @@ class HdcOtpWatcher:
             # Baseline existing screen codes silently so stale SMS already open won't trigger popups
             self._seed_screen_baseline(target)
 
-            # Clear old hilog buffer before streaming so historical logs don't trigger false scans
-            self._run_hdc(["shell", "hilog", "-r"], target=target, timeout=5)
-
+            # Never clear the phone's global HiLog ring buffer (`hilog -r`); instead filter
+            # buffered lines locally by comparing HiLog line timestamps against stream_start_ts.
+            stream_start_ts = time.time()
             cmd = [self._hdc_exe(), "-t", target, "shell", "hilog"]
             try:
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -301,17 +374,27 @@ class HdcOtpWatcher:
                 )
                 assert self._hilog_proc.stdout is not None
                 for line in self._hilog_proc.stdout:
-                    if self._stop_event.is_set() or not self.config.enabled or not self.config.hdc_watcher_enabled:
+                    if not self._is_auto_watch_active():
+                        self._cancel_pending_timer()
                         break
-                    if any(tok in line for tok in _SMS_TRIGGER_TOKENS):
-                        now = time.time()
-                        if now - self._last_scan_ts >= 2.0:
-                            self._last_scan_ts = now
-                            # Brief delay to let HarmonyOS notification banner finish rendering
-                            threading.Timer(0.7, self.scan_screen_for_otp).start()
+                    if not any(tok in line for tok in _SMS_TRIGGER_TOKENS):
+                        continue
+                    now = time.time()
+                    line_ts = parse_hilog_timestamp(line, now_ts=now)
+                    if line_ts is not None:
+                        if line_ts < stream_start_ts - 2.0:
+                            continue
+                    elif now - stream_start_ts < 0.8:
+                        # Skip unparseable lines during initial buffered burst
+                        continue
+                    if now - self._last_scan_ts >= 2.0:
+                        self._last_scan_ts = now
+                        # Brief delay to let HarmonyOS notification banner finish rendering
+                        self._schedule_delayed_scan(0.7)
             except Exception as e:
                 self.on_log(f"HDC 日志流中断: {e}")
             finally:
+                self._cancel_pending_timer()
                 self._terminate_hilog()
 
             if not self._stop_event.is_set():
@@ -338,6 +421,7 @@ class HdcOtpWatcher:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._cancel_pending_timer()
         self._terminate_hilog()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.5)

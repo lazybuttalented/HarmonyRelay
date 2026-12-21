@@ -116,51 +116,88 @@
   </div>
   <div class="toast" id="toast"></div>
   <script>
+    const MAX_FILE_BYTES = 100 * 1024 * 1024;
     const params = new URLSearchParams(location.search);
     const tokenInput = document.getElementById('tokenInput');
-    const saved = params.get('token') || localStorage.getItem('hr_token') || '';
+    const urlToken = (params.get('token') || '').trim();
+    const saved = urlToken || localStorage.getItem('hr_token') || '';
     tokenInput.value = saved;
     if (saved) localStorage.setItem('hr_token', saved);
+    if (urlToken && history.replaceState) {
+      // Remove long-lived token from address bar & browser history after saving locally
+      history.replaceState(null, '', location.pathname);
+    }
     tokenInput.addEventListener('change', () => { localStorage.setItem('hr_token', tokenInput.value.trim()); loadHub(); });
     const getToken = () => tokenInput.value.trim();
+    function escHtml(s) {
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
     function toast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg; el.style.display = 'block';
-      clearTimeout(window._t); window._t = setTimeout(() => el.style.display = 'none', 2200);
+      clearTimeout(window._t); window._t = setTimeout(() => el.style.display = 'none', 2600);
+    }
+    async function parseResp(res) {
+      let data = {};
+      try { data = await res.json(); } catch {}
+      const paused = res.status === 503 || data.paused === true || data.reason === 'relay_paused';
+      const ignored = data.ignored === true && !paused;
+      const accepted = res.ok && data.ok !== false && !paused && !ignored;
+      return { accepted, paused, ignored, data };
     }
     async function sendOtp() {
       const text = document.getElementById('textInput').value.trim();
       if (!text) return toast('请先输入或粘贴验证码');
-      const res = await fetch('/api/otp', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Relay-Token': getToken() },
-        body: JSON.stringify({ text, allow_bare_code: true })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || '发送失败');
-      if (data.ignored) return toast('未识别到验证码，已留在手机');
-      document.getElementById('textInput').value = '';
-      toast('已推送验证码：' + data.record.code);
+      try {
+        const res = await fetch('/api/otp', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Relay-Token': getToken() },
+          body: JSON.stringify({ text, allow_bare_code: true })
+        });
+        const { accepted, paused, ignored, data } = await parseResp(res);
+        if (paused) return toast(data.detail || '电脑端已暂停接收，内容未清空');
+        if (ignored) return toast(data.detail || '未识别到验证码，已留在手机');
+        if (!accepted) return toast(data.detail || ('发送失败 (HTTP ' + res.status + ')'));
+        document.getElementById('textInput').value = '';
+        toast('已推送验证码：' + data.record.code);
+      } catch { toast('网络异常，请确认电脑端正在运行'); }
     }
     async function sendHubText() {
       const text = document.getElementById('textInput').value.trim();
       if (!text) return toast('请输入或拖入文本');
-      const res = await fetch('/api/hub/text', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Relay-Token': getToken() },
-        body: JSON.stringify({ text })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || '发送失败');
-      document.getElementById('textInput').value = '';
-      toast('已同步到 Windows 中转站');
-      loadHub();
+      try {
+        const res = await fetch('/api/hub/text', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Relay-Token': getToken() },
+          body: JSON.stringify({ text })
+        });
+        const { accepted, paused, data } = await parseResp(res);
+        if (paused) return toast(data.detail || '电脑端已暂停接收，内容未清空');
+        if (!accepted) return toast(data.detail || ('发送失败 (HTTP ' + res.status + ')'));
+        document.getElementById('textInput').value = '';
+        toast('已同步到 Windows 中转站');
+        loadHub();
+      } catch { toast('网络异常，请确认电脑端正在运行'); }
     }
     async function uploadFiles(files) {
+      let okCount = 0, paused = false, failMsg = '';
       for (const f of files) {
-        const fd = new FormData(); fd.append('file', f);
-        const res = await fetch('/api/hub/file', { method: 'POST', headers: { 'X-Relay-Token': getToken() }, body: fd });
-        toast(res.ok ? ('已发送：' + f.name) : ('发送失败：' + f.name));
+        if (f.size > MAX_FILE_BYTES) {
+          failMsg = f.name + ' 超过 100 MB 上限';
+          continue;
+        }
+        try {
+          const fd = new FormData(); fd.append('file', f);
+          const res = await fetch('/api/hub/file', { method: 'POST', headers: { 'X-Relay-Token': getToken() }, body: fd });
+          const parsed = await parseResp(res);
+          if (parsed.paused) { paused = true; failMsg = parsed.data.detail || '电脑端已暂停接收'; break; }
+          if (!parsed.accepted) { failMsg = parsed.data.detail || ('发送失败：' + f.name); continue; }
+          okCount++;
+        } catch { failMsg = '网络异常：' + f.name; }
       }
-      loadHub();
+      if (paused) toast(failMsg);
+      else if (okCount > 0 && failMsg) toast('已发送 ' + okCount + ' 个，另有失败：' + failMsg);
+      else if (okCount > 0) toast('已发送 ' + okCount + ' 个文件到 Windows');
+      else if (failMsg) toast(failMsg);
+      if (okCount > 0) loadHub();
     }
     const dz = document.getElementById('dropZone');
     dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
@@ -180,9 +217,10 @@
         el.innerHTML = data.items.slice(0, 20).map(item => {
           const dir = item.direction === 'pc_to_phone' ? '电脑 → 手机' : '手机 → 电脑';
           const tm = new Date(item.created_at * 1000).toLocaleTimeString();
+          const ticket = item.download_ticket ? ('?ticket=' + encodeURIComponent(item.download_ticket)) : '';
           const body = item.kind === 'text'
-            ? `<div class="item-body">${item.text.replace(/</g,'&lt;')}</div>`
-            : `<a href="/api/hub/file/${item.id}?token=${encodeURIComponent(getToken())}" download>下载附件：${item.file_name} (${(item.size_bytes/1024).toFixed(1)} KB)</a>`;
+            ? `<div class="item-body">${escHtml(item.text)}</div>`
+            : `<a href="/api/hub/file/${encodeURIComponent(item.id)}${ticket}" download>下载附件：${escHtml(item.file_name)} (${(item.size_bytes/1024).toFixed(1)} KB)</a>`;
           return `<div class="item"><div class="item-meta"><span>${dir}</span><span>${tm}</span></div>${body}</div>`;
         }).join('');
       } catch { el.textContent = '连接失败'; }

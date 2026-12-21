@@ -1,0 +1,123 @@
+{
+  "cases": [
+    {
+      "name": "alipay_cn_standard",
+      "text": "【支付宝】您的登录验证码为 849261，5分钟内有效，请勿泄露给他人。",
+      "allow_bare_code": false,
+      "expected_code": "849261",
+      "expected_sender": "支付宝"
+    },
+    {
+      "name": "cn_reverse_order",
+      "text": "【腾讯科技】482910 是您的微信登录验证码，切勿转发。",
+      "allow_bare_code": false,
+      "expected_code": "482910",
+      "expected_sender": "腾讯科技"
+    },
+    {
+      "name": "cn_bracketed_code",
+      "text": "【华为】您的动态码【510927】用于本次登录验证。",
+      "allow_bare_code": false,
+      "expected_code": "510927",
+      "expected_sender": "华为"
+    },
+    {
+      "name": "en_forward_github",
+      "text": "[GitHub] Your verification code is 392814.",
+      "allow_bare_code": false,
+      "expected_code": "392814",
+      "expected_sender": "GitHub"
+    },
+    {
+      "name": "en_reverse_code",
+      "text": "[Google] 771029 is your Google security code.",
+      "allow_bare_code": false,
+      "expected_code": "771029",
+      "expected_sender": "Google"
+    },
+    {
+      "name": "harmonyos_banner_sender",
+      "text": "海马云 | 验证码通知 | 您的登录验证码：694844，刚刚",
+      "allow_bare_code": false,
+      "expected_code": "694844",
+      "expected_sender": "海马云"
+    },
+    {
+      "name": "harmonyos_copy_button",
+      "text": "复制验证码 903112",
+      "allow_bare_code": false,
+      "expected_code": "903112",
+      "expected_sender": "短信验证码"
+    },
+    {
+      "name": "bare_code_allowed",
+      "text": "928374",
+      "allow_bare_code": true,
+      "expected_code": "928374",
+      "expected_sender": "鸿蒙复制码"
+    },
+    {
+      "name": "bare_code_disallowed",
+      "text": "928374",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_annual_security_reminder_year",
+      "text": "2026年年度安全提醒：请勿向任何人泄露短信验证码，谨防电信诈骗。",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_order_notice_with_otp_warning",
+      "text": "您的订单编号 884210 已发货，温馨提示：请勿向他人泄露短信验证码。",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_order_id_after_otp_warning",
+      "text": "温馨提示：请勿泄露短信验证码，订单号 20261221 已为您派送。",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_bank_card_and_amount_with_otp_warning",
+      "text": "【招商银行】您尾号 4829 的卡片消费 1200 元，请勿向陌生人泄露验证码。",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_hotline_after_otp_warning",
+      "text": "请勿泄露短信验证码，如有疑问请致电客服 95588。",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_en_order_with_otp_warning",
+      "text": "Never share your verification code, order 884210 has shipped.",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_normal_chat",
+      "text": "今晚7点半在万象城吃饭，房间号 8842，别迟到！",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    },
+    {
+      "name": "negative_phone_number_only",
+      "text": "如有问题请致电 13800138000，切勿泄露验证码。",
+      "allow_bare_code": false,
+      "expected_code": null,
+      "expected_sender": null
+    }
+  ]
+}

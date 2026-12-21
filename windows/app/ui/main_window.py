@@ -43,7 +43,7 @@ from ..autostart import is_autostart_enabled, set_autostart
 from ..config import AppConfig, get_local_lan_ip
 from ..hdc_watcher import HdcOtpWatcher
 from ..lan_server import LanRelayServer
-from ..storage import RelayStore
+from ..storage import FileTooLargeError, MAX_HUB_FILE_BYTES, RelayStore
 from .design import (
     NavRailButton,
     NumberStepper,
@@ -58,6 +58,7 @@ from .hub_popup import copy_hub_item_to_clipboard, reveal_file_in_explorer
 
 class MainWindow(QMainWindow):
     manual_pull_finished = Signal(bool, str)
+    pc_files_staged = Signal(int, list)
     theme_changed = Signal(bool)
 
     def __init__(
@@ -89,6 +90,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self.manual_pull_finished.connect(self._on_manual_pull_done)
+        self.pc_files_staged.connect(self._on_pc_files_staged)
 
         self._build_ui()
         self._apply_theme()
@@ -824,12 +826,16 @@ class MainWindow(QMainWindow):
     def _delete_selected_hub(self) -> None:
         if not self._selected_hub_id:
             return
-        self.store.delete_hub_item(self._selected_hub_id)
+        deleted, preserved = self.store.delete_hub_item_ex(self._selected_hub_id)
         self._selected_hub_id = ""
         self.preview_title.setText("选择左侧一条中转站记录查看详情")
         self.preview_image.hide()
         self.preview_text.clear()
         self.refresh_hub()
+        if deleted and preserved:
+            self.set_log("已移除记录（自定义下载目录中的本地文件已保留）")
+        elif deleted:
+            self.set_log("已删除中转站记录")
 
     def _send_pc_clipboard(self) -> None:
         txt = QApplication.clipboard().text().strip()
@@ -849,23 +855,56 @@ class MainWindow(QMainWindow):
         self.refresh_hub()
         self.set_log("已放入中转站")
 
+    def _stage_pc_files_async(self, file_paths: list[Path], source_label: str) -> None:
+        valid = [p for p in file_paths if p.is_file()]
+        if not valid:
+            return
+        self.set_log(f"正在添加 {len(valid)} 个文件到中转站（后台分块拷贝）...")
+
+        def _worker() -> None:
+            added = 0
+            errors: list[str] = []
+            for fp in valid:
+                try:
+                    self.store.add_hub_file_from_path(fp, direction="pc_to_phone")
+                    added += 1
+                except FileTooLargeError as e:
+                    errors.append(str(e))
+                except Exception as e:
+                    errors.append(f"{fp.name}: {e}")
+            self.pc_files_staged.emit(added, errors)
+
+        threading.Thread(target=_worker, daemon=True, name=f"HarmonyRelay-Stage-{source_label}").start()
+
+    def _on_pc_files_staged(self, added: int, errors: list) -> None:
+        if added > 0:
+            self.refresh_hub()
+        if errors and added > 0:
+            self.set_log(f"已添加 {added} 个文件，{len(errors)} 个失败：{errors[0]}")
+            QMessageBox.warning(self, "部分文件未添加", "\n".join(errors[:5]))
+        elif errors:
+            self.set_log(f"添加文件失败：{errors[0]}")
+            QMessageBox.warning(self, "添加文件失败", "\n".join(errors[:5]))
+        elif added > 0:
+            self.set_log(f"已添加 {added} 个文件到中转站")
+
     def _add_pc_file(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "选择要放入中转站的文件")
-        for p in paths:
-            fp = Path(p)
-            if fp.is_file():
-                self.store.add_hub_file(fp.name, fp.read_bytes(), direction="pc_to_phone")
         if paths:
-            self.refresh_hub()
-            self.set_log(f"已添加 {len(paths)} 个文件到中转站")
+            self._stage_pc_files_async([Path(p) for p in paths], "dialog")
 
     def _clear_hub(self) -> None:
-        if QMessageBox.question(self, "确认清空", "确定清空全部中转站记录和缓存附件吗？") == QMessageBox.StandardButton.Yes:
-            self.store.clear_hub()
+        msg = "确定清空全部中转站记录吗？\n\n• 应用缓存目录中的临时附件会一并清理\n• 自定义下载目录中已保存的本地文件不会被删除"
+        if QMessageBox.question(self, "确认清空", msg) == QMessageBox.StandardButton.Yes:
+            preserved = self.store.clear_hub()
             self._selected_hub_id = ""
             self.preview_text.clear()
             self.preview_image.hide()
             self.refresh_hub()
+            if preserved > 0:
+                self.set_log(f"已清空中转站记录（自定义下载目录中的 {preserved} 个本地文件已保留）")
+            else:
+                self.set_log("已清空中转站记录与缓存附件")
 
     def _copy_code(self, code: str) -> None:
         QApplication.clipboard().setText(code)
@@ -903,12 +942,22 @@ class MainWindow(QMainWindow):
         os.startfile(str(p))
 
     def _save_settings(self) -> None:
+        new_token = self.token_edit.text().strip()
+        if not new_token:
+            QMessageBox.warning(
+                self,
+                "安全口令不能为空",
+                "安全口令 (Token) 不能为空，否则局域网鉴权将失效。已恢复原口令。",
+            )
+            self.token_edit.setText(self.config.token)
+            return
+
         old_port = self.config.port
         self.config.enabled = self.sw_enabled.isChecked()
         self.config.hdc_watcher_enabled = self.sw_hdc.isChecked()
         self.config.auto_copy_otp = self.sw_autocopy.isChecked()
         self.config.port = self.port_spin.value()
-        self.config.token = self.token_edit.text().strip()
+        self.config.token = new_token
         self.config.popup_duration_sec = self.duration_spin.value()
         self.config.wifi_target = self.wifi_edit.text().strip()
         self.config.autostart = self.sw_autostart.isChecked()
@@ -934,12 +983,8 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event: QDropEvent) -> None:
         md = event.mimeData()
         if md.hasUrls():
-            for url in md.urls():
-                fp = Path(url.toLocalFile())
-                if fp.is_file():
-                    self.store.add_hub_file(fp.name, fp.read_bytes(), direction="pc_to_phone")
-            self.refresh_hub()
-            self.set_log("已通过拖拽添加到中转站")
+            paths = [Path(url.toLocalFile()) for url in md.urls() if url.toLocalFile()]
+            self._stage_pc_files_async(paths, "drop")
         elif md.hasText():
             self.store.add_hub_text(md.text(), direction="pc_to_phone")
             self.refresh_hub()

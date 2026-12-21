@@ -150,16 +150,20 @@ struct Index {
       this.tabsController.changeIndex(1);
       const r = await this.client.sendHubText(this.currentConfig(), txt, '系统分享文本');
       this.statusText = r.message;
-      await this.refreshAll();
+      if (r.ok) {
+        await this.refreshAll();
+      }
     }
     if (this.pendingSharedUri) {
       const uri = this.pendingSharedUri;
       this.pendingSharedUri = '';
       this.currentTab = 1;
       this.tabsController.changeIndex(1);
-      const r = await this.client.sendFileUri(this.currentConfig(), uri);
+      const r = await this.client.sendFileUri(this.currentConfig(), uri, this.getHostCtx().cacheDir);
       this.statusText = r.message;
-      await this.refreshAll();
+      if (r.ok) {
+        await this.refreshAll();
+      }
     }
   }
 
@@ -246,11 +250,33 @@ struct Index {
       if (!res.photoUris || res.photoUris.length === 0) {
         return;
       }
+      const cacheDir = this.getHostCtx().cacheDir;
+      let okCount = 0;
+      let pausedMsg = '';
+      let failMsg = '';
       for (const uri of res.photoUris) {
-        const r = await this.client.sendFileUri(this.currentConfig(), uri);
-        this.statusText = r.message;
+        const r = await this.client.sendFileUri(this.currentConfig(), uri, cacheDir);
+        if (r.ok) {
+          okCount++;
+        } else if (r.status === 'paused') {
+          pausedMsg = r.message;
+          break;
+        } else {
+          failMsg = r.message;
+        }
       }
-      await this.refreshAll();
+      if (pausedMsg) {
+        this.statusText = pausedMsg;
+      } else if (okCount > 0 && failMsg) {
+        this.statusText = `已发送 ${okCount} 张图片，部分失败：${failMsg}`;
+      } else if (okCount > 0) {
+        this.statusText = `已发送 ${okCount} 张图片到 Windows`;
+      } else if (failMsg) {
+        this.statusText = failMsg;
+      }
+      if (okCount > 0) {
+        await this.refreshAll();
+      }
     } catch (_e) {
       this.statusText = '取消选择图片';
     }
@@ -264,11 +290,33 @@ struct Index {
       if (!uris || uris.length === 0) {
         return;
       }
+      const cacheDir = ctx.cacheDir;
+      let okCount = 0;
+      let pausedMsg = '';
+      let failMsg = '';
       for (const uri of uris) {
-        const r = await this.client.sendFileUri(this.currentConfig(), uri);
-        this.statusText = r.message;
+        const r = await this.client.sendFileUri(this.currentConfig(), uri, cacheDir);
+        if (r.ok) {
+          okCount++;
+        } else if (r.status === 'paused') {
+          pausedMsg = r.message;
+          break;
+        } else {
+          failMsg = r.message;
+        }
       }
-      await this.refreshAll();
+      if (pausedMsg) {
+        this.statusText = pausedMsg;
+      } else if (okCount > 0 && failMsg) {
+        this.statusText = `已发送 ${okCount} 个文件，部分失败：${failMsg}`;
+      } else if (okCount > 0) {
+        this.statusText = `已发送 ${okCount} 个文件到 Windows`;
+      } else if (failMsg) {
+        this.statusText = failMsg;
+      }
+      if (okCount > 0) {
+        await this.refreshAll();
+      }
     } catch (_e) {
       this.statusText = '取消选择文件';
     }
@@ -287,20 +335,42 @@ struct Index {
         return;
       }
       const records = uData.getRecords();
-      let sentCount = 0;
+      const cacheDir = this.getHostCtx().cacheDir;
+      let acceptedCount = 0;
+      let pausedCount = 0;
+      let failedCount = 0;
+      let lastError = '';
       for (const rec of records) {
         const rType = rec.getType();
         if (rType === uniformTypeDescriptor.UniformDataType.PLAIN_TEXT) {
           const plain = rec as unifiedDataChannel.PlainText;
           if (plain.textContent) {
-            await this.client.sendHubText(this.currentConfig(), plain.textContent, '超级中转站文本');
-            sentCount++;
+            const res = await this.client.sendHubText(this.currentConfig(), plain.textContent, '超级中转站文本');
+            if (res.ok) {
+              acceptedCount++;
+            } else if (res.status === 'paused') {
+              pausedCount++;
+              lastError = res.message;
+              break;
+            } else {
+              failedCount++;
+              lastError = res.message;
+            }
           }
         } else if (rType === uniformTypeDescriptor.UniformDataType.HYPERLINK) {
           const link = rec as unifiedDataChannel.Hyperlink;
           if (link.url) {
-            await this.client.sendHubText(this.currentConfig(), link.url, link.description || '超级中转站链接');
-            sentCount++;
+            const res = await this.client.sendHubText(this.currentConfig(), link.url, link.description || '超级中转站链接');
+            if (res.ok) {
+              acceptedCount++;
+            } else if (res.status === 'paused') {
+              pausedCount++;
+              lastError = res.message;
+              break;
+            } else {
+              failedCount++;
+              lastError = res.message;
+            }
           }
         } else if (
           rType === uniformTypeDescriptor.UniformDataType.IMAGE ||
@@ -308,15 +378,34 @@ struct Index {
         ) {
           const fileRec = rec as unifiedDataChannel.File;
           if (fileRec.uri) {
-            await this.client.sendFileUri(this.currentConfig(), fileRec.uri);
-            sentCount++;
+            const res = await this.client.sendFileUri(this.currentConfig(), fileRec.uri, cacheDir);
+            if (res.ok) {
+              acceptedCount++;
+            } else if (res.status === 'paused') {
+              pausedCount++;
+              lastError = res.message;
+              break;
+            } else {
+              failedCount++;
+              lastError = res.message;
+            }
           }
         }
       }
-      this.statusText = sentCount > 0
-        ? `已将 ${sentCount} 条中转站内容同步到 Windows`
-        : '暂未识别该格式，请使用下方“发图片 / 发文件”';
-      await this.refreshAll();
+      if (pausedCount > 0) {
+        this.statusText = lastError || '电脑端已暂停接收，未同步内容';
+      } else if (acceptedCount > 0 && failedCount > 0) {
+        this.statusText = `已同步 ${acceptedCount} 条，${failedCount} 条失败（${lastError}）`;
+      } else if (acceptedCount > 0) {
+        this.statusText = `已将 ${acceptedCount} 条中转站内容同步到 Windows`;
+      } else if (failedCount > 0) {
+        this.statusText = `同步失败：${lastError}`;
+      } else {
+        this.statusText = '暂未识别该格式，请使用下方“发图片 / 发文件”';
+      }
+      if (acceptedCount > 0) {
+        await this.refreshAll();
+      }
     } catch (e) {
       this.statusText = `解析中转站拖放失败: ${JSON.stringify(e)}`;
     }
@@ -324,9 +413,11 @@ struct Index {
 
   private async saveImageToGallery(item: HubRecord): Promise<void> {
     this.statusText = `正在下载并保存到相册：${item.file_name}...`;
+    const ctx = this.getHostCtx();
+    const tmpPath = `${ctx.cacheDir}/gallery_${item.id}.tmp`;
     try {
-      const bytes = await this.client.downloadFileBytes(this.currentConfig(), item.id);
-      if (!bytes || bytes.byteLength === 0) {
+      const ok = await this.client.downloadFileToPath(this.currentConfig(), item.id, tmpPath);
+      if (!ok) {
         this.statusText = '图片下载失败，请检查同一 Wi-Fi 连接';
         return;
       }
@@ -334,18 +425,34 @@ struct Index {
       const rawExt = dotIdx >= 0 ? item.file_name.substring(dotIdx + 1).toLowerCase() : 'jpg';
       const ext = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'].includes(rawExt) ? rawExt : 'jpg';
 
-      const ctx = this.getHostCtx();
       const phHelper = photoAccessHelper.getPhotoAccessHelper(ctx);
       const assetUri = await phHelper.createAsset(photoAccessHelper.PhotoType.IMAGE, ext);
-      const fdFile = fileIo.openSync(assetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      const srcFile = fileIo.openSync(tmpPath, fileIo.OpenMode.READ_ONLY);
+      const dstFile = fileIo.openSync(assetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
       try {
-        fileIo.writeSync(fdFile.fd, bytes);
+        const stat = fileIo.statSync(srcFile.fd);
+        const buf = new ArrayBuffer(Math.min(1024 * 1024, Math.max(1, stat.size)));
+        let offset = 0;
+        while (offset < stat.size) {
+          const n = fileIo.readSync(srcFile.fd, buf, { offset: offset, length: Math.min(buf.byteLength, stat.size - offset) });
+          if (n <= 0) {
+            break;
+          }
+          fileIo.writeSync(dstFile.fd, buf, { length: n });
+          offset += n;
+        }
       } finally {
-        fileIo.closeSync(fdFile);
+        fileIo.closeSync(dstFile);
+        fileIo.closeSync(srcFile);
       }
       this.statusText = `已保存到手机相册：${item.file_name}`;
     } catch (e) {
       this.statusText = `保存相册失败: ${JSON.stringify(e)}`;
+    } finally {
+      try {
+        fileIo.unlinkSync(tmpPath);
+      } catch (_err) {
+      }
     }
   }
 
@@ -402,16 +509,10 @@ struct Index {
       }
 
       if (needDownload) {
-        const bytes = await this.client.downloadFileBytes(this.currentConfig(), item.id);
-        if (!bytes || bytes.byteLength === 0) {
+        const ok = await this.client.downloadFileToPath(this.currentConfig(), item.id, localPath);
+        if (!ok) {
           this.statusText = '文件下载失败，请检查同一 Wi-Fi 连接';
           return;
-        }
-        const f = fileIo.openSync(localPath, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-        try {
-          fileIo.writeSync(f.fd, bytes);
-        } finally {
-          fileIo.closeSync(f);
         }
       }
 
@@ -432,13 +533,14 @@ struct Index {
 
   private async saveFileToDevice(item: HubRecord): Promise<void> {
     this.statusText = `正在下载文件：${item.file_name}...`;
+    const ctx = this.getHostCtx();
+    const tmpPath = `${ctx.cacheDir}/save_${item.id}.tmp`;
     try {
-      const bytes = await this.client.downloadFileBytes(this.currentConfig(), item.id);
-      if (!bytes || bytes.byteLength === 0) {
+      const ok = await this.client.downloadFileToPath(this.currentConfig(), item.id, tmpPath);
+      if (!ok) {
         this.statusText = '文件下载失败，请检查同一 Wi-Fi 连接';
         return;
       }
-      const ctx = this.getHostCtx();
       const docPicker = new picker.DocumentViewPicker(ctx);
       const saveOpt = new picker.DocumentSaveOptions();
       saveOpt.newFileNames = [item.file_name || 'download.bin'];
@@ -447,15 +549,32 @@ struct Index {
         this.statusText = '已取消保存';
         return;
       }
-      const fdFile = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      const srcFile = fileIo.openSync(tmpPath, fileIo.OpenMode.READ_ONLY);
+      const dstFile = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
       try {
-        fileIo.writeSync(fdFile.fd, bytes);
+        const stat = fileIo.statSync(srcFile.fd);
+        const buf = new ArrayBuffer(Math.min(1024 * 1024, Math.max(1, stat.size)));
+        let offset = 0;
+        while (offset < stat.size) {
+          const n = fileIo.readSync(srcFile.fd, buf, { offset: offset, length: Math.min(buf.byteLength, stat.size - offset) });
+          if (n <= 0) {
+            break;
+          }
+          fileIo.writeSync(dstFile.fd, buf, { length: n });
+          offset += n;
+        }
       } finally {
-        fileIo.closeSync(fdFile);
+        fileIo.closeSync(dstFile);
+        fileIo.closeSync(srcFile);
       }
       this.statusText = `已保存到文件管理：${item.file_name}`;
     } catch (e) {
       this.statusText = `保存文件失败: ${JSON.stringify(e)}`;
+    } finally {
+      try {
+        fileIo.unlinkSync(tmpPath);
+      } catch (_err) {
+      }
     }
   }
 
@@ -759,14 +878,14 @@ struct Index {
                     .maxLines(4)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 } else if (item.kind === 'image') {
-                  Image(this.client.fileUrl(this.currentConfig(), item.id))
+                  Image(this.client.filePreviewUrl(this.currentConfig(), item))
                     .width('100%')
                     .height(176)
                     .objectFit(ImageFit.Cover)
                     .borderRadius(10)
                     .backgroundColor('#EFECE5')
                     .onClick(() => {
-                      this.previewImageUrl = this.client.fileUrl(this.currentConfig(), item.id);
+                      this.previewImageUrl = this.client.filePreviewUrl(this.currentConfig(), item);
                     })
                 } else if (item.file_name) {
                   Row({ space: 8 }) {
