@@ -472,8 +472,15 @@ class HubPopupBar(QWidget):
         self._duration_ms = max(5, duration_sec) * 1000
 
         raw_name = item.file_name or item.title or "收到文件"
-        if len(raw_name) > 20:
-            raw_name = raw_name[:14] + "…" + raw_name[-5:]
+        if len(raw_name) > 22:
+            dot = raw_name.rfind(".")
+            if 0 < dot < len(raw_name) - 1 and (len(raw_name) - dot) <= 10:
+                stem, ext = raw_name[:dot], raw_name[dot:]
+                tail = (stem[-2:] if len(stem) > 5 else "") + ext
+                head_len = max(6, 22 - 3 - len(tail))
+                raw_name = f"{stem[:head_len]}...{tail}"
+            else:
+                raw_name = raw_name[:12] + "..." + raw_name[-7:]
         self._name_label.setText(raw_name)
         has_file = bool(item.file_path)
         self._name_label.set_capabilities(

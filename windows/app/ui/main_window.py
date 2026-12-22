@@ -50,6 +50,7 @@ from ..lan_server import LanRelayServer
 from ..network import list_lan_adapters
 from ..storage import FileTooLargeError, MAX_HUB_FILE_BYTES, RelayStore
 from .design import (
+    ElidedLabel,
     NavRailButton,
     NumberStepper,
     ToggleSwitch,
@@ -57,6 +58,9 @@ from .design import (
     get_theme,
     make_brand_logo_pixmap,
     make_vector_icon,
+    show_confirm_dialog,
+    show_diagnostics_dialog,
+    show_info_dialog,
 )
 from .hub_popup import copy_hub_item_to_clipboard, reveal_file_in_explorer
 
@@ -300,6 +304,8 @@ class MainWindow(QMainWindow):
 
         self.hub_scroll = QScrollArea()
         self.hub_scroll.setWidgetResizable(True)
+        self.hub_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.hub_scroll.viewport().setStyleSheet("background: transparent;")
         self.hub_list_host = QWidget()
         self.hub_list_host.setStyleSheet("background: transparent;")
         self.hub_cards_layout = QVBoxLayout(self.hub_list_host)
@@ -377,6 +383,8 @@ class MainWindow(QMainWindow):
 
         self.otp_scroll = QScrollArea()
         self.otp_scroll.setWidgetResizable(True)
+        self.otp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.otp_scroll.viewport().setStyleSheet("background: transparent;")
         self.otp_host = QWidget()
         self.otp_host.setStyleSheet("background: transparent;")
         self.otp_cards_layout = QVBoxLayout(self.otp_host)
@@ -514,11 +522,15 @@ class MainWindow(QMainWindow):
 
         dev_scroll = QScrollArea()
         dev_scroll.setWidgetResizable(True)
+        dev_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         dev_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        dev_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        dev_scroll.viewport().setStyleSheet("background: transparent;")
         dev_inner = QWidget()
+        dev_inner.setStyleSheet("background: transparent;")
         self.trusted_devices_layout = QVBoxLayout(dev_inner)
-        self.trusted_devices_layout.setContentsMargins(0, 0, 0, 0)
-        self.trusted_devices_layout.setSpacing(6)
+        self.trusted_devices_layout.setContentsMargins(0, 2, 4, 2)
+        self.trusted_devices_layout.setSpacing(8)
         dev_scroll.setWidget(dev_inner)
         tl.addWidget(dev_scroll, 1)
         right_col.addWidget(trust_card, 1)
@@ -693,6 +705,7 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         self.refresh_hub()
         self.refresh_otps()
+        self.refresh_trusted_devices()
         self.theme_changed.emit(self.theme.is_dark)
 
     def _apply_theme(self) -> None:
@@ -760,8 +773,11 @@ class MainWindow(QMainWindow):
     def _clear_layout(self, layout: QVBoxLayout) -> None:
         while layout.count():
             child = layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+            w = child.widget()
+            if w:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
     def refresh_hub(self) -> None:
         self._clear_layout(self.hub_cards_layout)
@@ -800,7 +816,8 @@ class MainWindow(QMainWindow):
             top.addWidget(ts)
             cl.addLayout(top)
 
-            title = QLabel(item.title)
+            title_mode = "filename" if item.kind in ("file", "image") else "right"
+            title = ElidedLabel(item.title, mode=title_mode)
             title.setStyleSheet("font-weight: 600; font-size: 13px;")
             cl.addWidget(title)
 
@@ -836,9 +853,9 @@ class MainWindow(QMainWindow):
 
             mid = QVBoxLayout()
             mid.setSpacing(2)
-            sender = QLabel(f"{rec.sender}  ·  {time.strftime('%m-%d %H:%M:%S', time.localtime(rec.created_at))}")
+            sender = ElidedLabel(f"{rec.sender}  ·  {time.strftime('%m-%d %H:%M:%S', time.localtime(rec.created_at))}")
             sender.setStyleSheet("font-weight: 600; font-size: 13px;")
-            snip = QLabel(rec.raw_text.replace("\n", " ")[:90])
+            snip = ElidedLabel(rec.raw_text.replace("\n", " ")[:120])
             snip.setStyleSheet(f"color: {self.theme.text_secondary}; font-size: 12px;")
             mid.addWidget(sender)
             mid.addWidget(snip)
@@ -888,8 +905,11 @@ class MainWindow(QMainWindow):
             return
         while self.trusted_devices_layout.count():
             child = self.trusted_devices_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+            w = child.widget()
+            if w:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         trust_store = getattr(self.server, "trust_store", None)
         devices = trust_store.list_devices() if trust_store else []
@@ -902,25 +922,62 @@ class MainWindow(QMainWindow):
             return
 
         for dev in devices[:8]:
+            t = self.theme
             row_card = QFrame()
-            row_card.setObjectName("HubItemCard")
+            row_card.setStyleSheet(
+                f"QFrame {{ background-color: {t.canvas}; border: 1px solid {t.border_subtle};"
+                f"border-radius: 10px; }}"
+            )
             rl = QHBoxLayout(row_card)
-            rl.setContentsMargins(10, 7, 10, 7)
-            rl.setSpacing(8)
+            rl.setContentsMargins(12, 9, 10, 9)
+            rl.setSpacing(10)
+
+            dot = QLabel()
+            dot.setFixedSize(8, 8)
+            dot_color = t.text_muted if dev.revoked else (t.success if dev.encrypted else t.brand)
+            dot.setStyleSheet(f"background-color: {dot_color}; border: none; border-radius: 4px;")
+            rl.addWidget(dot)
 
             info = QVBoxLayout()
-            info.setSpacing(1)
-            badge = "已撤销" if dev.revoked else ("加密" if dev.encrypted else "明文")
-            title = QLabel(f"{dev.device_name}  [{badge}]")
-            title.setStyleSheet("font-weight: 600; font-size: 12px;")
-            sub = QLabel(f"{dev.last_ip} · {time.strftime('%m-%d %H:%M', time.localtime(dev.last_seen))}")
-            sub.setStyleSheet(f"color: {self.theme.text_muted}; font-size: 11px;")
-            info.addWidget(title)
+            info.setSpacing(3)
+
+            top_line = QHBoxLayout()
+            top_line.setSpacing(6)
+            name_lbl = QLabel(dev.device_name)
+            name_lbl.setStyleSheet(
+                f"color: {t.text_primary}; font-weight: 600; font-size: 12.5px; border: none; background: transparent;"
+            )
+            top_line.addWidget(name_lbl)
+
+            if dev.revoked:
+                b_txt = "已撤销"
+                b_bg = "rgba(209, 73, 73, 0.14)"
+                b_fg = "#D14949"
+            elif dev.encrypted:
+                b_txt = "端到端加密"
+                b_bg = "rgba(63, 142, 98, 0.14)" if not t.is_dark else "rgba(91, 181, 131, 0.18)"
+                b_fg = t.success
+            else:
+                b_txt = "明文"
+                b_bg = t.brand_soft
+                b_fg = t.brand
+
+            badge = QLabel(b_txt)
+            badge.setStyleSheet(
+                f"background-color: {b_bg}; color: {b_fg}; border: none; border-radius: 5px;"
+                f"padding: 1px 6px; font-size: 10.5px; font-weight: 600;"
+            )
+            top_line.addWidget(badge)
+            top_line.addStretch(1)
+            info.addLayout(top_line)
+
+            sub = QLabel(f"{dev.last_ip}  ·  {time.strftime('%m-%d %H:%M', time.localtime(dev.last_seen))}")
+            sub.setStyleSheet(f"color: {t.text_muted}; font-size: 11px; border: none; background: transparent;")
             info.addWidget(sub)
             rl.addLayout(info, 1)
 
             btn_toggle = QPushButton("恢复" if dev.revoked else "撤销")
-            btn_toggle.setObjectName("OutlineBtn" if dev.revoked else "DangerBtn")
+            btn_toggle.setObjectName("OutlineBtn" if dev.revoked else "DangerGhostBtn")
             btn_toggle.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             btn_toggle.clicked.connect(
                 lambda _c=False, did=dev.device_id, rev=not dev.revoked: self._toggle_device_revoke(did, rev)
@@ -946,27 +1003,14 @@ class MainWindow(QMainWindow):
         threading.Thread(target=_worker, daemon=True, name="HarmonyRelay-Diag").start()
 
     def _on_diagnostics_done(self, items: list) -> None:
-        lines: list[str] = []
-        all_ok = True
-        for item in items:
-            if not isinstance(item, DiagnosticItem):
-                continue
-            mark = "✔" if item.ok else "✘"
-            if not item.ok:
-                all_ok = False
-            lines.append(f"{mark} {item.name}：{item.summary}")
-            if item.detail:
-                lines.append(f"    {item.detail}")
+        all_ok = all(bool(getattr(i, "ok", True)) for i in items)
         self.set_log("网络与防火墙自检完成（全部正常）" if all_ok else "网络与防火墙自检发现待处理项")
-        QMessageBox.information(self, "网络与防火墙自检结果", "\n".join(lines))
+        show_diagnostics_dialog(self, self.theme, items, on_allow_firewall=self._allow_firewall_clicked)
 
     def _allow_firewall_clicked(self) -> None:
         ok, msg = request_allow_firewall_ports(self.config.port)
         self.set_log(msg)
-        if ok:
-            QMessageBox.information(self, "防火墙放行", msg)
-        else:
-            QMessageBox.warning(self, "防火墙放行", msg)
+        show_info_dialog(self, self.theme, "防火墙放行", msg)
 
     def _refresh_qr(self) -> None:
         ip = get_local_lan_ip(self.config.preferred_ip)
@@ -1080,10 +1124,10 @@ class MainWindow(QMainWindow):
             self.refresh_hub()
         if errors and added > 0:
             self.set_log(f"已添加 {added} 个文件，{len(errors)} 个失败：{errors[0]}")
-            QMessageBox.warning(self, "部分文件未添加", "\n".join(errors[:5]))
+            show_info_dialog(self, self.theme, "部分文件未添加", "\n".join(errors[:5]))
         elif errors:
             self.set_log(f"添加文件失败：{errors[0]}")
-            QMessageBox.warning(self, "添加文件失败", "\n".join(errors[:5]))
+            show_info_dialog(self, self.theme, "添加文件失败", "\n".join(errors[:5]))
         elif added > 0:
             self.set_log(f"已添加 {added} 个文件到中转站")
 
@@ -1094,7 +1138,7 @@ class MainWindow(QMainWindow):
 
     def _clear_hub(self) -> None:
         msg = "确定清空全部中转站记录吗？\n\n• 应用缓存目录中的临时附件会一并清理\n• 自定义下载目录中已保存的本地文件不会被删除"
-        if QMessageBox.question(self, "确认清空", msg) == QMessageBox.StandardButton.Yes:
+        if show_confirm_dialog(self, self.theme, "确认清空", msg, confirm_text="确认清空", danger=True):
             preserved = self.store.clear_hub()
             self._selected_hub_id = ""
             self.preview_text.clear()
@@ -1121,12 +1165,12 @@ class MainWindow(QMainWindow):
     def _on_manual_pull_done(self, ok: bool, msg: str) -> None:
         self.set_log(msg)
         if not ok:
-            QMessageBox.information(self, "读取结果", msg)
+            show_info_dialog(self, self.theme, "读取结果", msg)
 
     def _connect_wifi_clicked(self) -> None:
         ok, msg = self.watcher.connect_wifi(self.wifi_edit.text().strip())
         self.set_log(msg)
-        QMessageBox.information(self, "Wi-Fi HDC 连接", msg)
+        show_info_dialog(self, self.theme, "Wi-Fi HDC 连接", msg)
 
     def _browse_download_dir(self) -> None:
         current = self.download_dir_edit.text().strip() or str(self.config.get_download_dir())
@@ -1143,8 +1187,9 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         new_token = self.token_edit.text().strip()
         if not new_token:
-            QMessageBox.warning(
+            show_info_dialog(
                 self,
+                self.theme,
                 "安全口令不能为空",
                 "安全口令 (Token) 不能为空，否则局域网鉴权将失效。已恢复原口令。",
             )
@@ -1174,7 +1219,7 @@ class MainWindow(QMainWindow):
         self.on_config_changed()
         self.set_log(f"设置已保存（{msg_auto}）")
         if not ok_auto:
-            QMessageBox.warning(self, "开机自启提示", msg_auto)
+            show_info_dialog(self, self.theme, "开机自启提示", msg_auto)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls() or event.mimeData().hasText():

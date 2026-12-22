@@ -99,7 +99,12 @@ class AppConfig:
                 filtered = {k: v for k, v in raw.items() if k in valid_keys}
                 cfg = cls(**filtered)
                 changed = False
-                # Never allow an empty/whitespace token from a corrupted config
+                # Detect schema migration: if older config.json lacked token/e2ee_key/device_id,
+                # dataclass default_factory already populated them in memory — force save to persist!
+                for key_name in ("token", "e2ee_key", "device_id"):
+                    if not str(raw.get(key_name) or "").strip():
+                        changed = True
+                # Never allow an empty/whitespace token/key/device_id
                 if not (cfg.token or "").strip():
                     cfg.token = secrets.token_hex(4).upper()
                     changed = True

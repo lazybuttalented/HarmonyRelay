@@ -17,6 +17,9 @@
       },
       {
         "name": "ohos.permission.GET_NETWORK_INFO"
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
       }
     ],
     "abilities": [
@@ -28,6 +31,9 @@
         "label": "$string:EntryAbility_label",
         "exported": true,
         "launchType": "singleton",
+        "backgroundModes": [
+          "dataTransfer"
+        ],
         "startWindowIcon": "$media:app_icon",
         "startWindowBackground": "$color:start_window_background",
         "skills": [

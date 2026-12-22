@@ -12,8 +12,31 @@ import math
 from dataclasses import dataclass
 
 from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QSpinBox, QWidget
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
 
 UI_FONT_FAMILY = "Microsoft YaHei UI"
 
@@ -270,15 +293,58 @@ def build_app_qss(t: ThemeTokens) -> str:
         background: transparent;
         border: none;
     }}
+    QScrollArea > QWidget > QWidget {{
+        background: transparent;
+    }}
     QScrollBar:vertical {{
         background: transparent;
-        width: 7px;
-        margin: 4px 0;
+        border: none;
+        width: 8px;
+        margin: 4px 1px 4px 1px;
     }}
     QScrollBar::handle:vertical {{
         background: {t.border_subtle};
+        border: none;
         border-radius: 3px;
-        min-height: 28px;
+        min-height: 32px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: {t.brand};
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0px;
+        width: 0px;
+        border: none;
+        background: transparent;
+    }}
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+        background: transparent;
+        border: none;
+    }}
+    QScrollBar:horizontal {{
+        background: transparent;
+        border: none;
+        height: 8px;
+        margin: 1px 4px 1px 4px;
+    }}
+    QScrollBar::handle:horizontal {{
+        background: {t.border_subtle};
+        border: none;
+        border-radius: 3px;
+        min-width: 32px;
+    }}
+    QScrollBar::handle:horizontal:hover {{
+        background: {t.brand};
+    }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+        height: 0px;
+        width: 0px;
+        border: none;
+        background: transparent;
+    }}
+    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+        background: transparent;
+        border: none;
     }}
     QScrollBar::handle:vertical:hover {{
         background: {t.text_muted};
@@ -677,3 +743,305 @@ class NumberStepper(QFrame):
         )
         self._btn_minus.setStyleSheet(btn_qss)
         self._btn_plus.setStyleSheet(btn_qss)
+
+
+class StyledDialog(QDialog):
+    """Frameless Claude-styled dialog matching HarmonyRelay Light/Dark themes (replaces raw OS QMessageBox)."""
+
+    def __init__(self, parent: QWidget | None, theme: ThemeTokens, title: str, min_width: int = 430) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self._theme = theme
+        self._drag_pos = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+
+        self._card = QFrame()
+        self._card.setObjectName("DialogCard")
+        self._card.setMinimumWidth(min_width)
+        shadow = QGraphicsDropShadowEffect(self._card)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 8)
+        shadow.setColor(QColor(0, 0, 0, 90 if theme.is_dark else 42))
+        self._card.setGraphicsEffect(shadow)
+        outer.addWidget(self._card)
+
+        self._root = QVBoxLayout(self._card)
+        self._root.setContentsMargins(0, 0, 0, 0)
+        self._root.setSpacing(0)
+
+        # Header bar
+        self._hdr = QFrame()
+        self._hdr.setObjectName("DialogHeader")
+        self._hdr.setFixedHeight(48)
+        hl = QHBoxLayout(self._hdr)
+        hl.setContentsMargins(18, 0, 12, 0)
+        hl.setSpacing(9)
+
+        logo = QLabel()
+        logo.setPixmap(make_brand_logo_pixmap(20))
+        logo.setFixedSize(20, 20)
+        hl.addWidget(logo)
+
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet(
+            f"font-size: 14px; font-weight: 700; color: {theme.text_primary}; background: transparent;"
+        )
+        hl.addWidget(title_lbl, 1)
+
+        btn_x = QPushButton()
+        btn_x.setObjectName("WinCloseBtn")
+        btn_x.setIcon(make_vector_icon("close", theme.text_secondary, 11))
+        btn_x.setIconSize(QSize(11, 11))
+        btn_x.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_x.clicked.connect(self.reject)
+        hl.addWidget(btn_x)
+        self._root.addWidget(self._hdr)
+
+        # Body container
+        self.body_layout = QVBoxLayout()
+        self.body_layout.setContentsMargins(20, 16, 20, 16)
+        self.body_layout.setSpacing(10)
+        self._root.addLayout(self.body_layout, 1)
+
+        # Footer container
+        self.footer_layout = QHBoxLayout()
+        self.footer_layout.setContentsMargins(20, 4, 20, 18)
+        self.footer_layout.setSpacing(10)
+        self.footer_layout.addStretch(1)
+        self._root.addLayout(self.footer_layout)
+
+        self._apply_dialog_qss(theme)
+
+    def _apply_dialog_qss(self, t: ThemeTokens) -> None:
+        self.setStyleSheet(
+            build_app_qss(t)
+            + f"""
+            QFrame#DialogCard {{
+                background-color: {t.canvas};
+                border: 1px solid {t.border_subtle};
+                border-radius: 14px;
+            }}
+            QFrame#DialogHeader {{
+                background-color: {t.surface};
+                border-bottom: 1px solid {t.divider};
+                border-top-left-radius: 13px;
+                border-top-right-radius: 13px;
+            }}
+            """
+        )
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 62:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+
+def show_info_dialog(
+    parent: QWidget | None,
+    theme: ThemeTokens,
+    title: str,
+    message: str,
+    primary_text: str = "知道了",
+) -> None:
+    dlg = StyledDialog(parent, theme, title, min_width=400)
+    lbl = QLabel(message)
+    lbl.setWordWrap(True)
+    lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    lbl.setStyleSheet(
+        f"color: {theme.text_primary}; font-size: 13px; line-height: 1.5; background: transparent;"
+    )
+    dlg.body_layout.addWidget(lbl)
+
+    btn_ok = QPushButton(primary_text)
+    btn_ok.setObjectName("PrimaryBtn")
+    btn_ok.setMinimumWidth(88)
+    btn_ok.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+    btn_ok.clicked.connect(dlg.accept)
+    dlg.footer_layout.addWidget(btn_ok)
+    dlg.exec()
+
+
+def show_confirm_dialog(
+    parent: QWidget | None,
+    theme: ThemeTokens,
+    title: str,
+    message: str,
+    confirm_text: str = "确认",
+    cancel_text: str = "取消",
+    danger: bool = False,
+) -> bool:
+    dlg = StyledDialog(parent, theme, title, min_width=410)
+    lbl = QLabel(message)
+    lbl.setWordWrap(True)
+    lbl.setStyleSheet(
+        f"color: {theme.text_primary}; font-size: 13px; background: transparent;"
+    )
+    dlg.body_layout.addWidget(lbl)
+
+    btn_cancel = QPushButton(cancel_text)
+    btn_cancel.setObjectName("OutlineBtn")
+    btn_cancel.setMinimumWidth(82)
+    btn_cancel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+    btn_cancel.clicked.connect(dlg.reject)
+    dlg.footer_layout.addWidget(btn_cancel)
+
+    btn_ok = QPushButton(confirm_text)
+    btn_ok.setObjectName("DangerBtn" if danger else "PrimaryBtn")
+    btn_ok.setMinimumWidth(86)
+    btn_ok.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+    btn_ok.clicked.connect(dlg.accept)
+    dlg.footer_layout.addWidget(btn_ok)
+    return dlg.exec() == QDialog.DialogCode.Accepted
+
+
+def show_diagnostics_dialog(
+    parent: QWidget | None,
+    theme: ThemeTokens,
+    items: list,
+    on_allow_firewall=None,
+) -> None:
+    dlg = StyledDialog(parent, theme, "网络与防火墙自检结果", min_width=520)
+    needs_fw = False
+
+    for item in items:
+        ok = bool(getattr(item, "ok", True))
+        name = str(getattr(item, "name", ""))
+        summary = str(getattr(item, "summary", ""))
+        detail = str(getattr(item, "detail", ""))
+        if not ok and "防火墙" in name:
+            needs_fw = True
+
+        row_card = QFrame()
+        row_card.setStyleSheet(
+            f"QFrame {{ background-color: {theme.surface}; border: 1px solid {theme.border_subtle};"
+            f"border-radius: 10px; }}"
+        )
+        rl = QHBoxLayout(row_card)
+        rl.setContentsMargins(14, 10, 14, 10)
+        rl.setSpacing(12)
+
+        badge = QLabel("正常" if ok else "待处理")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedWidth(54)
+        badge.setFixedHeight(24)
+        if ok:
+            badge_bg = "rgba(63, 142, 98, 0.14)" if not theme.is_dark else "rgba(91, 181, 131, 0.18)"
+            badge_fg = theme.success
+        else:
+            badge_bg = theme.brand_soft
+            badge_fg = theme.brand
+        badge.setStyleSheet(
+            f"background: {badge_bg}; color: {badge_fg}; border: none; border-radius: 6px;"
+            f"font-size: 11.5px; font-weight: 700;"
+        )
+        rl.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+
+        col = QVBoxLayout()
+        col.setSpacing(3)
+        t_lbl = QLabel(f"{name}  ·  {summary}")
+        t_lbl.setWordWrap(True)
+        t_lbl.setStyleSheet(
+            f"color: {theme.text_primary}; font-size: 13px; font-weight: 600; border: none; background: transparent;"
+        )
+        col.addWidget(t_lbl)
+        if detail:
+            d_lbl = QLabel(detail)
+            d_lbl.setWordWrap(True)
+            d_lbl.setStyleSheet(
+                f"color: {theme.text_secondary}; font-size: 11.5px; border: none; background: transparent;"
+            )
+            col.addWidget(d_lbl)
+        rl.addLayout(col, 1)
+        dlg.body_layout.addWidget(row_card)
+
+    if needs_fw and on_allow_firewall is not None:
+        btn_fw = QPushButton("一键放行防火墙")
+        btn_fw.setObjectName("SoftBtn")
+        btn_fw.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_fw.clicked.connect(lambda: (dlg.accept(), on_allow_firewall()))
+        dlg.footer_layout.addWidget(btn_fw)
+
+    btn_close = QPushButton("知道了")
+    btn_close.setObjectName("PrimaryBtn")
+    btn_close.setMinimumWidth(88)
+    btn_close.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+    btn_close.clicked.connect(dlg.accept)
+    dlg.footer_layout.addWidget(btn_close)
+    dlg.exec()
+
+
+class ElidedLabel(QLabel):
+    """
+    Single-line label that cleanly elides overflowing text and never stretches its container.
+    - mode="right": standard trailing ellipsis (for text snippets / SMS)
+    - mode="filename": middle ellipsis that ALWAYS preserves the file extension (e.g. 'abc...xyz.docx')
+    """
+
+    def __init__(self, text: str = "", parent: QWidget | None = None, mode: str = "right") -> None:
+        super().__init__(text, parent)
+        self._mode = mode
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(0, sh.height())
+
+    @staticmethod
+    def _elide_filename(fm: QFontMetrics, text: str, avail_w: int) -> str:
+        if avail_w <= 0 or fm.horizontalAdvance(text) <= avail_w:
+            return text
+        dot = text.rfind(".")
+        if 0 < dot < len(text) - 1 and (len(text) - dot) <= 10:
+            stem = text[:dot]
+            ext = text[dot:]
+            # Keep 2-3 trailing stem chars + full extension so both name tail & extension stay readable
+            tail = (stem[-3:] if len(stem) > 6 else "") + ext
+            ellipsis = "..."
+            tail_w = fm.horizontalAdvance(ellipsis + tail)
+            if tail_w >= avail_w:
+                # Very narrow fallback: guarantee at least "...<ext>"
+                tail = ext
+                tail_w = fm.horizontalAdvance(ellipsis + tail)
+                if tail_w >= avail_w:
+                    return fm.elidedText(text, Qt.TextElideMode.ElideMiddle, avail_w)
+            rem_w = avail_w - tail_w
+            prefix_src = stem[: len(stem) - (len(tail) - len(ext))]
+            # Binary search longest prefix that fits rem_w
+            lo, hi = 0, len(prefix_src)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fm.horizontalAdvance(prefix_src[:mid]) <= rem_w:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return f"{prefix_src[:lo]}{ellipsis}{tail}"
+        return fm.elidedText(text, Qt.TextElideMode.ElideMiddle, avail_w)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        fm = QFontMetrics(self.font())
+        avail_w = max(0, self.width() - 2)
+        if self._mode == "filename":
+            elided = self._elide_filename(fm, self.text(), avail_w)
+        else:
+            elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, avail_w)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.drawText(self.rect(), int(self.alignment()) | Qt.TextFlag.TextSingleLine, elided)
+        p.end()

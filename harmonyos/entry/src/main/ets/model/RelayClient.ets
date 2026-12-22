@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
 import {
+  computeKeyFingerprint,
   decodeE2eeKey,
   decryptEncryptedFile,
   decryptJsonString,
@@ -44,6 +45,7 @@ export interface OtpHistoryItem {
 export interface HubSyncData {
   items: HubRecord[];
   otps: OtpHistoryItem[];
+  errorMessage?: string;
 }
 
 export type RelayStatus = 'accepted' | 'paused' | 'ignored' | 'error';
@@ -215,6 +217,21 @@ export class RelayClient {
         readTimeout: 4000
       });
       if (resp.responseCode === 200) {
+        if (cfg.e2eeKey.trim().length > 0 && typeof resp.result === 'string') {
+          try {
+            const info = JSON.parse(resp.result) as Record<string, Object>;
+            const serverFp = typeof info['e2ee_fp'] === 'string' ? (info['e2ee_fp'] as string) : '';
+            const localFp = await computeKeyFingerprint(cfg.e2eeKey);
+            if (serverFp && localFp && serverFp !== localFp) {
+              return {
+                ok: false,
+                status: 'error',
+                message: '端到端密钥已变更，请前往「配对」页重新扫码'
+              };
+            }
+          } catch (_e) {
+          }
+        }
         return { ok: true, status: 'accepted', message: '已连接家庭局域网 Windows 端（端到端加密）' };
       }
       return { ok: false, status: 'error', message: `连接异常 (HTTP ${resp.responseCode})` };
@@ -454,9 +471,15 @@ export class RelayClient {
           };
         }
       }
-      return { items: [], otps: [] };
+      if (resp.responseCode === 401) {
+        return { items: [], otps: [], errorMessage: '安全口令不正确，请重新扫码配对' };
+      }
+      if (resp.responseCode === 403) {
+        return { items: [], otps: [], errorMessage: '当前设备已被电脑端撤销信任' };
+      }
+      return { items: [], otps: [], errorMessage: `同步失败 (HTTP ${resp.responseCode})` };
     } catch (_e) {
-      return { items: [], otps: [] };
+      return { items: [], otps: [], errorMessage: '加密数据解密失败，请前往「配对」页重新扫码' };
     } finally {
       req.destroy();
     }

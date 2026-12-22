@@ -17,6 +17,7 @@ REPO_ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import app.config as config_mod
 import app.lan_server as server_mod
 import app.storage as storage_mod
 import app.trust_store as trust_mod
@@ -393,6 +394,24 @@ def test_network_filter_udp_discovery_e2ee_and_trust_store():
             trust.set_revoked("hm_test_dev1", False)
             r_restored = client.get("/api/hub", headers=enc_headers)
             assert r_restored.status_code == 200
+
+    # 4. Legacy config.json migration MUST persist e2ee_key & device_id across restarts!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        cfg_path = tmp / "config.json"
+        cfg_path.write_text(json.dumps({"port": 19876, "token": "LEGACY99"}), encoding="utf-8")
+        with (
+            patch.object(config_mod, "APP_DIR", tmp),
+            patch.object(config_mod, "CONFIG_PATH", cfg_path),
+            patch.object(config_mod, "DATA_DIR", tmp / "data"),
+            patch.object(config_mod, "FILES_DIR", tmp / "data" / "files"),
+        ):
+            cfg1 = AppConfig.load()
+            raw_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+            assert raw_after.get("e2ee_key") == cfg1.e2ee_key and len(cfg1.e2ee_key) >= 40
+            assert raw_after.get("device_id") == cfg1.device_id and len(cfg1.device_id) >= 8
+            cfg2 = AppConfig.load()
+            assert cfg2.e2ee_key == cfg1.e2ee_key and cfg2.device_id == cfg1.device_id
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/lazybuttalented/HarmonyRelay/actions/workflows/build-windows.yml"><img src="https://github.com/lazybuttalented/HarmonyRelay/actions/workflows/build-windows.yml/badge.svg" alt="Build Windows EXE"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-D97757.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-D97757.svg" alt="License: MITNC-1.0"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/HarmonyOS-NEXT%20(ArkTS)-141413" alt="HarmonyOS NEXT">
 </p>
@@ -193,6 +193,6 @@ $env:PYTHONPATH = (Get-Location).Path
 
 ---
 
-## 开源协议
+## 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）。

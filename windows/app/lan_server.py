@@ -35,6 +35,7 @@ from .crypto import (
     ENC_HEADER_NAME,
     KEY_MODE_HEADER,
     CryptoError,
+    compute_key_fingerprint,
     decode_e2ee_key,
     decrypt_json,
     decrypt_upload_stream_to_file,
@@ -317,6 +318,7 @@ class LanRelayServer:
                 "port": self.config.port,
                 "discovery_port": DISCOVERY_PORT,
                 "crypto_v": 1,
+                "e2ee_fp": compute_key_fingerprint(self.config.e2ee_key),
                 "require_encryption": self.config.require_encryption,
                 "max_file_bytes": MAX_HUB_FILE_BYTES,
             }

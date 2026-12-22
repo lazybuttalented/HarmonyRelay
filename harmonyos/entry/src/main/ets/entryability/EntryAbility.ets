@@ -1,10 +1,24 @@
 import { UIAbility, Want, AbilityConstant } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { backgroundRelay } from '../model/BackgroundRelay';
 
 export default class EntryAbility extends UIAbility {
   private handleIncomingWant(want: Want): void {
     if (want.parameters) {
+      const hrAction = want.parameters['hrAction'];
+      if (typeof hrAction === 'string' && hrAction.length > 0) {
+        const hrItemId = typeof want.parameters['hrItemId'] === 'string' ? (want.parameters['hrItemId'] as string) : '';
+        const hrText = typeof want.parameters['hrText'] === 'string' ? (want.parameters['hrText'] as string) : '';
+        const payload = JSON.stringify({
+          action: hrAction,
+          itemId: hrItemId,
+          text: hrText,
+          ts: Date.now()
+        });
+        AppStorage.setOrCreate('pendingNotifAction', payload);
+        return;
+      }
       const sharedText = want.parameters['ability.params.stream'] || want.parameters['text'] || '';
       if (typeof sharedText === 'string' && sharedText.trim().length > 0) {
         AppStorage.setOrCreate('pendingSharedText', sharedText.trim());
@@ -18,11 +32,27 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, 'HarmonyRelay', 'EntryAbility onCreate');
     this.handleIncomingWant(want);
+    backgroundRelay.init(this.context);
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, 'HarmonyRelay', 'EntryAbility onNewWant');
     this.handleIncomingWant(want);
+  }
+
+  onForeground(): void {
+    hilog.info(0x0000, 'HarmonyRelay', 'EntryAbility onForeground');
+    backgroundRelay.onEnterForeground();
+  }
+
+  onBackground(): void {
+    hilog.info(0x0000, 'HarmonyRelay', 'EntryAbility onBackground -> starting DATA_TRANSFER keepalive');
+    backgroundRelay.startBackgroundKeepAlive();
+  }
+
+  onDestroy(): void {
+    hilog.info(0x0000, 'HarmonyRelay', 'EntryAbility onDestroy');
+    backgroundRelay.destroy();
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {

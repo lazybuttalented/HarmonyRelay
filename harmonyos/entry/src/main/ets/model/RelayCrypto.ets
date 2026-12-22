@@ -74,6 +74,15 @@ export async function computeTokenFingerprint(token: string): Promise<string> {
   return bytesToHex(digest).substring(0, 16);
 }
 
+export async function computeKeyFingerprint(encodedKey: string): Promise<string> {
+  const clean = encodedKey.trim();
+  if (!clean) {
+    return '';
+  }
+  const digest = await sha256Bytes(textEncoder.encodeInto(`hr-kfp:${clean}`));
+  return bytesToHex(digest).substring(0, 12);
+}
+
 export async function deriveTokenKey(token: string): Promise<Uint8Array> {
   const clean = token.trim();
   return await sha256Bytes(textEncoder.encodeInto(`hr-e2ee-v1:${clean}`));

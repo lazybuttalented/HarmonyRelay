@@ -62,6 +62,14 @@ def derive_token_key(token: str) -> bytes:
     return hashlib.sha256(f"hr-e2ee-v1:{clean}".encode("utf-8")).digest()
 
 
+def compute_key_fingerprint(encoded_key: str) -> str:
+    """One-way 12-hex SHA-256 fingerprint of e2ee_key for mismatch detection in /api/ping (never leaks key)."""
+    clean = (encoded_key or "").strip()
+    if not clean:
+        return ""
+    return hashlib.sha256(f"hr-kfp:{clean}".encode("utf-8")).hexdigest()[:12]
+
+
 def _b64_encode(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 

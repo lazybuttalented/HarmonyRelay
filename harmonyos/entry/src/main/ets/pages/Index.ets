@@ -6,9 +6,17 @@ import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { common, Want, wantConstant } from '@kit.AbilityKit';
 import { extractOtp } from '../model/OtpParser';
 import { discoverLanPcs } from '../model/LanDiscovery';
+import { backgroundRelay } from '../model/BackgroundRelay';
 import { HubRecord, OtpHistoryItem, RelayClient, RelayConfig } from '../model/RelayClient';
+import { ensureNotificationPermission } from '../model/SystemNotifier';
 
 const PREF_NAME = 'harmony_relay_prefs';
+
+interface PendingNotifPayload {
+  action?: string;
+  itemId?: string;
+  text?: string;
+}
 
 @Entry
 @Component
@@ -31,13 +39,14 @@ struct Index {
 
   @StorageLink('pendingSharedText') @Watch('onIncomingShare') pendingSharedText: string = '';
   @StorageLink('pendingSharedUri') @Watch('onIncomingShare') pendingSharedUri: string = '';
+  @StorageLink('pendingNotifAction') @Watch('onIncomingNotifAction') pendingNotifAction: string = '';
+  @StorageLink('bgSyncVersion') @Watch('onBgSyncUpdated') bgSyncVersion: number = 0;
   @StorageProp('topAvoidVp') topAvoidVp: number = 38;
   @StorageProp('bottomAvoidVp') bottomAvoidVp: number = 22;
 
   private client: RelayClient = new RelayClient();
   private pref: preferences.Preferences | null = null;
   private tabsController: TabsController = new TabsController();
-  private pollTimerId: number = -1;
   private pushedDataHubIds: Set<string> = new Set();
 
   private getHostCtx(): common.UIAbilityContext {
@@ -46,6 +55,7 @@ struct Index {
 
   async aboutToAppear(): Promise<void> {
     await this.loadPrefs();
+    ensureNotificationPermission(this.getHostCtx());
     if (this.host.trim()) {
       this.statusText = '正在连接家庭局域网...';
       const res = await this.client.ping(this.currentConfig());
@@ -64,7 +74,7 @@ struct Index {
       this.statusText = '未配对：请前往「配对」页扫码连接电脑';
     }
     await this.onIncomingShare();
-    this.startAutoSync();
+    await this.onIncomingNotifAction();
   }
 
   private async tryAutoDiscoverPc(silent: boolean): Promise<void> {
@@ -91,21 +101,61 @@ struct Index {
   }
 
   aboutToDisappear(): void {
-    if (this.pollTimerId !== -1) {
-      clearInterval(this.pollTimerId);
-      this.pollTimerId = -1;
+  }
+
+  private async onBgSyncUpdated(): Promise<void> {
+    if (this.relayEnabled && this.host.trim() && this.token.trim()) {
+      const data = await this.client.fetchSyncData(this.currentConfig());
+      if (!data.errorMessage) {
+        this.connected = true;
+        this.hubItems = data.items;
+        this.otpItems = data.otps;
+      }
     }
   }
 
-  private startAutoSync(): void {
-    if (this.pollTimerId !== -1) {
-      clearInterval(this.pollTimerId);
+  private async onIncomingNotifAction(): Promise<void> {
+    const raw = this.pendingNotifAction;
+    if (!raw) {
+      return;
     }
-    this.pollTimerId = setInterval(async () => {
-      if (this.relayEnabled && this.connected) {
-        await this.refreshAll();
+    this.pendingNotifAction = '';
+    try {
+      const payload = JSON.parse(raw) as PendingNotifPayload;
+      const action = payload.action || '';
+      const itemId = payload.itemId || '';
+      const text = payload.text || '';
+
+      if (action === 'copy' && text.length > 0) {
+        await this.copyToPhoneClipboard(text);
+        this.statusText = '已复制电脑发来的文本';
+        return;
       }
-    }, 3000);
+
+      if (action === 'open' && itemId.length > 0) {
+        let target = this.hubItems.find((x: HubRecord) => x.id === itemId);
+        if (!target) {
+          await this.refreshAll();
+          target = this.hubItems.find((x: HubRecord) => x.id === itemId);
+        }
+        if (target) {
+          this.currentTab = 1;
+          this.tabsController.changeIndex(1);
+          if (target.kind === 'image') {
+            this.previewImageUrl = this.client.filePreviewUrl(this.currentConfig(), target);
+          } else {
+            await this.openFileWithExternalApp(target);
+          }
+        }
+        return;
+      }
+
+      if (action === 'view') {
+        this.currentTab = 1;
+        this.tabsController.changeIndex(1);
+      }
+    } catch (_e) {
+    }
   }
 
   private async insertIntoDataHub(item: HubRecord): Promise<void> {
@@ -160,6 +210,7 @@ struct Index {
       await this.pref.put('e2eeKey', this.e2eeKey.trim());
       await this.pref.put('relayEnabled', this.relayEnabled);
       await this.pref.flush();
+      await backgroundRelay.reloadFromPrefs();
     } catch (_e) {
     }
   }
@@ -178,7 +229,26 @@ struct Index {
   }
 
   private async refreshAll(): Promise<void> {
-    const data = await this.client.fetchSyncData(this.currentConfig());
+    const data = await backgroundRelay.pollOnce();
+    if (!data) {
+      const direct = await this.client.fetchSyncData(this.currentConfig());
+      if (direct.errorMessage) {
+        this.connected = false;
+        this.statusText = direct.errorMessage;
+        return;
+      }
+      for (const item of direct.items) {
+        backgroundRelay.markKnownId(item.id);
+      }
+      this.hubItems = direct.items;
+      this.otpItems = direct.otps;
+      return;
+    }
+    if (data.errorMessage) {
+      this.connected = false;
+      this.statusText = data.errorMessage;
+      return;
+    }
     this.hubItems = data.items;
     this.otpItems = data.otps;
   }
@@ -927,6 +997,7 @@ struct Index {
                     .textAlign(TextAlign.End)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .ellipsisMode(item.kind === 'text' ? EllipsisMode.END : EllipsisMode.CENTER)
                 }
                 .width('100%')
 
@@ -959,6 +1030,7 @@ struct Index {
                       .layoutWeight(1)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .ellipsisMode(EllipsisMode.CENTER)
                   }
                   .width('100%')
                   .padding({ top: 8, bottom: 8, left: 10, right: 10 })
