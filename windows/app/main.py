@@ -3,10 +3,18 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
 from pathlib import Path
+
+# PyInstaller windowed (`console=False`) executables leave sys.stdout/stderr as None,
+# which breaks libraries like uvicorn/logging that call `.isatty()` or `.write()`.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

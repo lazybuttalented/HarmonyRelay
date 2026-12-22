@@ -2,8 +2,91 @@
 """PyInstaller single-file spec for HarmonyRelay Windows client."""
 
 from pathlib import Path
+import ctypes
+import os
+import sys
 
 ROOT = Path(SPECPATH).resolve().parent  # .../windows
+
+# Windows 10/11 built-in system DLLs that must NEVER be bundled from third-party
+# toolchains on PATH (e.g. Anaconda's legacy ucrtbase.dll / icuuc.dll / api-ms-win-*),
+# otherwise Qt6Core.dll fails at runtime with ERROR_PROC_NOT_FOUND.
+_OS_SYSTEM_DLL_PREFIXES = (
+    "api-ms-win-",
+    "ext-ms-win-",
+    "icudt",
+)
+_OS_SYSTEM_DLL_NAMES = {
+    "ucrtbase.dll",
+    "icu.dll",
+    "icuuc.dll",
+    "icuin.dll",
+}
+_MSVC_RUNTIME_DLLS = {
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+}
+
+
+def _file_version_tuple(path: str) -> tuple[int, int, int, int]:
+    """Read Windows PE FileVersionInfo as a 4-int tuple for comparison."""
+    if sys.platform != "win32" or not os.path.isfile(path):
+        return (0, 0, 0, 0)
+    try:
+        ver_dll = ctypes.windll.version
+        size = ver_dll.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return (0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(path, 0, size, buf):
+            return (0, 0, 0, 0)
+        ptr = ctypes.c_void_p()
+        length = ctypes.c_uint()
+        if not ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return (0, 0, 0, 0)
+
+        class _VS_FIXEDFILEINFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", ctypes.c_uint32),
+                ("dwStrucVersion", ctypes.c_uint32),
+                ("dwFileVersionMS", ctypes.c_uint32),
+                ("dwFileVersionLS", ctypes.c_uint32),
+            ]
+
+        info = ctypes.cast(ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
+        return (
+            (info.dwFileVersionMS >> 16) & 0xFFFF,
+            info.dwFileVersionMS & 0xFFFF,
+            (info.dwFileVersionLS >> 16) & 0xFFFF,
+            info.dwFileVersionLS & 0xFFFF,
+        )
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _sanitize_windows_binaries(binaries):
+    """Strip conflicting OS system DLLs and unify MSVC CRT versions across the bundle."""
+    best_crt: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+    for dest, src, kind in binaries:
+        base = os.path.basename(dest).lower()
+        if base in _MSVC_RUNTIME_DLLS and src:
+            ver = _file_version_tuple(src)
+            prev = best_crt.get(base)
+            if prev is None or ver > prev[0]:
+                best_crt[base] = (ver, src)
+
+    cleaned = []
+    for dest, src, kind in binaries:
+        base = os.path.basename(dest).lower()
+        if base in _OS_SYSTEM_DLL_NAMES or base.startswith(_OS_SYSTEM_DLL_PREFIXES):
+            continue
+        if base in best_crt:
+            src = best_crt[base][1]
+        cleaned.append((dest, src, kind))
+    return cleaned
 
 hiddenimports = [
     "uvicorn.logging",
@@ -21,6 +104,7 @@ hiddenimports = [
     "python_multipart",
     "PIL.Image",
     "cryptography.hazmat.primitives.ciphers.aead",
+    "cryptography.exceptions",
 ]
 
 excludes = [
@@ -74,6 +158,8 @@ a = Analysis(
     noarchive=False,
     optimize=1,
 )
+
+a.binaries = _sanitize_windows_binaries(a.binaries)
 
 pyz = PYZ(a.pure)
 

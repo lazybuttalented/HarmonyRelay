@@ -566,6 +566,7 @@ class LanRelayServer:
             port=self.config.port,
             log_level="warning",
             access_log=False,
+            log_config=None,
         )
         self._server = uvicorn.Server(uv_cfg)
 
