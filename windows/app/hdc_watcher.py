@@ -426,3 +426,18 @@ class HdcOtpWatcher:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.5)
         self._thread = None
+
+    def handle_system_resume(self) -> None:
+        """
+        Called after Windows wakes from sleep/hibernate: tears down any zombie hilog pipe
+        and attempts Wi-Fi HDC reconnection in a daemon thread so the watcher loop recovers seamlessly.
+        """
+        self._cancel_pending_timer()
+        self._terminate_hilog()
+        if not self._is_auto_watch_active():
+            return
+        if self.config.wifi_target:
+            def _reconn() -> None:
+                self._run_hdc(["tconn", self.config.wifi_target], timeout=10)
+            threading.Thread(target=_reconn, daemon=True, name="HarmonyRelay-HDC-Resume").start()
+        self.on_log("检测到系统休眠唤醒，已自动重置 HDC 事件监听")

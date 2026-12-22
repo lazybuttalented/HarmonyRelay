@@ -1,10 +1,11 @@
-import { pasteboard } from '@kit.BasicServicesKit';
+import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { preferences, unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { common, Want, wantConstant } from '@kit.AbilityKit';
 import { extractOtp } from '../model/OtpParser';
+import { discoverLanPcs } from '../model/LanDiscovery';
 import { HubRecord, OtpHistoryItem, RelayClient, RelayConfig } from '../model/RelayClient';
 
 const PREF_NAME = 'harmony_relay_prefs';
@@ -16,6 +17,8 @@ struct Index {
   @State host: string = '';
   @State portText: string = '19876';
   @State token: string = '';
+  @State e2eeKey: string = '';
+  @State deviceId: string = '';
   @State relayEnabled: boolean = true;
   @State connected: boolean = false;
   @State statusText: string = '请先前往「配对」页扫码或填写电脑 IP';
@@ -50,13 +53,41 @@ struct Index {
       this.statusText = res.message;
       if (res.ok) {
         await this.refreshAll();
+      } else if (this.token.trim()) {
+        // PC's LAN IP may have changed via DHCP — seamlessly rediscover via UDP broadcast
+        await this.tryAutoDiscoverPc(true);
       }
+    } else if (this.token.trim()) {
+      await this.tryAutoDiscoverPc(true);
     } else {
       this.connected = false;
       this.statusText = '未配对：请前往「配对」页扫码连接电脑';
     }
     await this.onIncomingShare();
     this.startAutoSync();
+  }
+
+  private async tryAutoDiscoverPc(silent: boolean): Promise<void> {
+    this.statusText = '正在局域网自动发现电脑...';
+    const pcs = await discoverLanPcs(this.token, this.host, 1800);
+    if (pcs.length === 0) {
+      if (!silent) {
+        this.statusText = '未在局域网发现电脑（请确认同一 Wi-Fi 且电脑已放行 UDP 19877）';
+      }
+      return;
+    }
+    const target = pcs[0];
+    this.host = target.ip;
+    this.portText = String(target.port);
+    await this.savePrefs();
+    const res = await this.client.ping(this.currentConfig());
+    this.connected = res.ok;
+    if (res.ok) {
+      this.statusText = `已自动发现并连接 ${target.deviceName} (${target.ip}:${target.port})`;
+      await this.refreshAll();
+    } else {
+      this.statusText = res.message;
+    }
   }
 
   aboutToDisappear(): void {
@@ -105,7 +136,15 @@ struct Index {
       this.host = (await this.pref.get('host', '')) as string;
       this.portText = (await this.pref.get('portText', '19876')) as string;
       this.token = (await this.pref.get('token', '')) as string;
+      this.e2eeKey = (await this.pref.get('e2eeKey', '')) as string;
       this.relayEnabled = (await this.pref.get('relayEnabled', true)) as boolean;
+      let storedId = (await this.pref.get('deviceId', '')) as string;
+      if (!storedId) {
+        storedId = `hm_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000000).toString(36)}`;
+        await this.pref.put('deviceId', storedId);
+        await this.pref.flush();
+      }
+      this.deviceId = storedId;
     } catch (_e) {
     }
   }
@@ -118,6 +157,7 @@ struct Index {
       await this.pref.put('host', this.host.trim());
       await this.pref.put('portText', this.portText.trim());
       await this.pref.put('token', this.token.trim());
+      await this.pref.put('e2eeKey', this.e2eeKey.trim());
       await this.pref.put('relayEnabled', this.relayEnabled);
       await this.pref.flush();
     } catch (_e) {
@@ -125,10 +165,14 @@ struct Index {
   }
 
   private currentConfig(): RelayConfig {
+    const devName = deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS 手机';
     return {
       host: this.host,
       port: Number(this.portText) || 19876,
       token: this.token,
+      e2eeKey: this.e2eeKey,
+      deviceId: this.deviceId || 'harmony_device',
+      deviceName: devName,
       enabled: this.relayEnabled
     };
   }
@@ -176,20 +220,35 @@ struct Index {
         enableAlbum: true
       });
       const raw = (result.originalValue || '').trim();
-      const match = raw.match(/^https?:\/\/([^:/]+):(\d+)\/?(?:\?token=([^&\s]+))?/i);
+      const match = raw.match(/^https?:\/\/([^:/]+):(\d+)\/?(?:\?([^\s]+))?/i);
       if (!match) {
         this.statusText = '未识别到有效的 HarmonyRelay 配对二维码';
         return;
       }
       this.host = match[1];
       this.portText = match[2];
-      if (match[3]) {
-        this.token = decodeURIComponent(match[3]);
+      const queryStr = match[3] || '';
+      if (queryStr) {
+        const pairs = queryStr.split('&');
+        for (const pair of pairs) {
+          const eqIdx = pair.indexOf('=');
+          if (eqIdx <= 0) {
+            continue;
+          }
+          const key = pair.substring(0, eqIdx).trim().toLowerCase();
+          const val = decodeURIComponent(pair.substring(eqIdx + 1).trim());
+          if (key === 'token' && val) {
+            this.token = val;
+          } else if (key === 'k' && val) {
+            this.e2eeKey = val;
+          }
+        }
       }
       await this.savePrefs();
       const pingRes = await this.client.ping(this.currentConfig());
       this.connected = pingRes.ok;
-      this.statusText = pingRes.ok ? `扫码配对成功 (${this.host}:${this.portText})` : pingRes.message;
+      const encTag = this.e2eeKey ? ' · 已启用端到端加密' : '';
+      this.statusText = pingRes.ok ? `扫码配对成功 (${this.host}:${this.portText}${encTag})` : pingRes.message;
       if (pingRes.ok) {
         await this.refreshAll();
       }
@@ -1033,6 +1092,13 @@ struct Index {
             .backgroundColor('#D97757')
             .fontColor('#FFFFFF')
             .onClick(async () => { await this.scanWindowsQr(); })
+
+          Button('自动发现局域网电脑（换 IP 无感重连）')
+            .width('100%')
+            .height(42)
+            .backgroundColor('#F6E7DF')
+            .fontColor('#C6613F')
+            .onClick(async () => { await this.tryAutoDiscoverPc(false); })
         }
         .width('100%')
         .padding(16)

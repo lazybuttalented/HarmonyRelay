@@ -33,6 +33,7 @@ SINGLE_INSTANCE_KEY = "HarmonyRelay_Windows_SingleInstance_Lock"
 class EventBridge(QObject):
     otp_received = Signal(object)
     hub_updated = Signal(object)
+    devices_changed = Signal()
     status_changed = Signal(str)
     log_message = Signal(str)
 
@@ -76,6 +77,7 @@ def main() -> int:
         on_otp=lambda rec: bridge.otp_received.emit(rec),
         on_hub_updated=lambda item: bridge.hub_updated.emit(item),
         on_log=lambda msg: bridge.log_message.emit(msg),
+        on_devices_changed=lambda: bridge.devices_changed.emit(),
     )
 
     watcher = HdcOtpWatcher(
@@ -175,6 +177,7 @@ def main() -> int:
 
     bridge.otp_received.connect(handle_otp)
     bridge.hub_updated.connect(handle_hub)
+    bridge.devices_changed.connect(window.refresh_trusted_devices)
     bridge.status_changed.connect(window.set_status)
     bridge.log_message.connect(window.set_log)
 

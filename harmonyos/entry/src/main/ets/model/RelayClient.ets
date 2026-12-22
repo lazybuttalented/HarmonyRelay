@@ -1,13 +1,23 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
+import {
+  decodeE2eeKey,
+  decryptEncryptedFile,
+  decryptJsonString,
+  deriveTokenKey,
+  encryptFileToTemp,
+  encryptJsonString
+} from './RelayCrypto';
 
 export const MAX_HUB_FILE_BYTES: number = 100 * 1024 * 1024; // 100 MB consistent with Windows server
-const STREAM_CHUNK_BYTES: number = 1024 * 1024; // 1 MB chunked copy
 
 export interface RelayConfig {
   host: string;
   port: number;
   token: string;
+  e2eeKey: string;
+  deviceId: string;
+  deviceName: string;
   enabled: boolean;
 }
 
@@ -53,22 +63,77 @@ interface ServerActionBody {
   detail?: string;
 }
 
+interface CipherContext {
+  keyBytes: Uint8Array;
+  keyMode: string; // 'e2ee' | 'token'
+}
+
 export class RelayClient {
   private baseUrl(cfg: RelayConfig): string {
     return `http://${cfg.host.trim()}:${cfg.port}`;
   }
 
-  private parseActionResponse(resp: http.HttpResponse, successMsg: string): RelayResult {
-    let body: ServerActionBody = {};
-    if (typeof resp.result === 'string' && resp.result.trim().length > 0) {
-      try {
-        body = JSON.parse(resp.result) as ServerActionBody;
-      } catch (_e) {
+  private async resolveCipher(cfg: RelayConfig): Promise<CipherContext> {
+    const qrKey = decodeE2eeKey(cfg.e2eeKey);
+    if (qrKey) {
+      return { keyBytes: qrKey, keyMode: 'e2ee' };
+    }
+    const derived = await deriveTokenKey(cfg.token);
+    return { keyBytes: derived, keyMode: 'token' };
+  }
+
+  private authHeaders(
+    cfg: RelayConfig,
+    cipher: CipherContext,
+    contentType?: string
+  ): Record<string, string> {
+    const h: Record<string, string> = {
+      'X-Relay-Token': cfg.token.trim(),
+      'X-Relay-Enc': 'aes-256-gcm',
+      'X-Relay-Key-Mode': cipher.keyMode,
+      'X-Relay-Device-Id': cfg.deviceId,
+      'X-Relay-Device-Name': cfg.deviceName
+    };
+    if (contentType) {
+      h['Content-Type'] = contentType;
+    }
+    return h;
+  }
+
+  private async decodeResponseJson(rawResult: Object, keyBytes: Uint8Array): Promise<string> {
+    if (typeof rawResult !== 'string') {
+      return '';
+    }
+    const trimmed = rawResult.trim();
+    if (!trimmed) {
+      return '';
+    }
+    try {
+      const probe = JSON.parse(trimmed) as Record<string, Object>;
+      if (probe['v'] === 1 && probe['alg'] === 'AES-256-GCM' && typeof probe['ct'] === 'string') {
+        return await decryptJsonString(trimmed, keyBytes);
       }
+    } catch (_e) {
+    }
+    return trimmed;
+  }
+
+  private async parseActionResponse(
+    resp: http.HttpResponse,
+    keyBytes: Uint8Array,
+    successMsg: string
+  ): Promise<RelayResult> {
+    let body: ServerActionBody = {};
+    try {
+      const plainStr = await this.decodeResponseJson(resp.result, keyBytes);
+      if (plainStr.length > 0) {
+        body = JSON.parse(plainStr) as ServerActionBody;
+      }
+    } catch (_e) {
     }
 
     const isPaused =
-      resp.responseCode === 503 && (body.paused === true || body.reason === 'relay_paused') ||
+      (resp.responseCode === 503 && (body.paused === true || body.reason === 'relay_paused')) ||
       body.paused === true ||
       body.reason === 'relay_paused';
 
@@ -85,6 +150,14 @@ export class RelayClient {
         ok: false,
         status: 'error',
         message: '安全口令 (Token) 不正确，请扫码重新配对'
+      };
+    }
+
+    if (resp.responseCode === 403) {
+      return {
+        ok: false,
+        status: 'error',
+        message: body.detail || '当前设备已被电脑端撤销信任'
       };
     }
 
@@ -138,11 +211,11 @@ export class RelayClient {
     try {
       const resp = await req.request(`${this.baseUrl(cfg)}/api/ping`, {
         method: http.RequestMethod.GET,
-        connectTimeout: 5000,
-        readTimeout: 5000
+        connectTimeout: 4000,
+        readTimeout: 4000
       });
       if (resp.responseCode === 200) {
-        return { ok: true, status: 'accepted', message: '已连接家庭局域网 Windows 端' };
+        return { ok: true, status: 'accepted', message: '已连接家庭局域网 Windows 端（端到端加密）' };
       }
       return { ok: false, status: 'error', message: `连接异常 (HTTP ${resp.responseCode})` };
     } catch (_e) {
@@ -158,22 +231,22 @@ export class RelayClient {
     }
     const req = http.createHttp();
     try {
+      const cipher = await this.resolveCipher(cfg);
+      const plainJson = JSON.stringify({
+        text,
+        code,
+        sender,
+        allow_bare_code: true
+      });
+      const encBody = await encryptJsonString(plainJson, cipher.keyBytes);
       const resp = await req.request(`${this.baseUrl(cfg)}/api/otp`, {
         method: http.RequestMethod.POST,
-        header: {
-          'Content-Type': 'application/json',
-          'X-Relay-Token': cfg.token.trim()
-        },
-        extraData: JSON.stringify({
-          text,
-          code,
-          sender,
-          allow_bare_code: true
-        }),
+        header: this.authHeaders(cfg, cipher, 'application/json'),
+        extraData: encBody,
         connectTimeout: 6000,
         readTimeout: 6000
       });
-      return this.parseActionResponse(resp, `验证码已弹出到电脑底部：${code || '已识别'}`);
+      return await this.parseActionResponse(resp, cipher.keyBytes, `验证码已加密发送到电脑：${code || '已识别'}`);
     } catch (_e) {
       return { ok: false, status: 'error', message: '网络请求失败，请确认 Windows 端正在运行' };
     } finally {
@@ -187,17 +260,16 @@ export class RelayClient {
     }
     const req = http.createHttp();
     try {
+      const cipher = await this.resolveCipher(cfg);
+      const encBody = await encryptJsonString(JSON.stringify({ text, title }), cipher.keyBytes);
       const resp = await req.request(`${this.baseUrl(cfg)}/api/hub/text`, {
         method: http.RequestMethod.POST,
-        header: {
-          'Content-Type': 'application/json',
-          'X-Relay-Token': cfg.token.trim()
-        },
-        extraData: JSON.stringify({ text, title }),
+        header: this.authHeaders(cfg, cipher, 'application/json'),
+        extraData: encBody,
         connectTimeout: 6000,
         readTimeout: 6000
       });
-      return this.parseActionResponse(resp, '中转站文本已同步到 Windows');
+      return await this.parseActionResponse(resp, cipher.keyBytes, '中转站文本已加密同步到 Windows');
     } catch (_e) {
       return { ok: false, status: 'error', message: '同步异常，请检查局域网连接' };
     } finally {
@@ -211,8 +283,7 @@ export class RelayClient {
     }
     const req = http.createHttp();
     let srcFile: fileIo.File | null = null;
-    let tmpFile: fileIo.File | null = null;
-    let tmpPath: string = '';
+    let encTmpPath: string = '';
     try {
       srcFile = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
       const stat = fileIo.statSync(srcFile.fd);
@@ -228,73 +299,42 @@ export class RelayClient {
       const rawName = parts.length > 0 ? decodeURIComponent(parts[parts.length - 1]) : 'harmony_file.bin';
       const fileName = rawName.length > 0 ? rawName : 'harmony_file.bin';
 
-      let formItem: http.MultiFormData;
-      if (cacheDir.length > 0) {
-        // Stream-copy URI to sandbox temp file in 1 MB chunks so large files never spike JS heap
-        tmpPath = `${cacheDir}/hr_upload_${Date.now()}_${Math.floor(Math.random() * 100000)}.tmp`;
-        tmpFile = fileIo.openSync(
-          tmpPath,
-          fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
-        );
-        const chunkBuf = new ArrayBuffer(Math.min(STREAM_CHUNK_BYTES, stat.size));
-        let offset = 0;
-        while (offset < stat.size) {
-          const toRead = Math.min(chunkBuf.byteLength, stat.size - offset);
-          const readBytes = fileIo.readSync(srcFile.fd, chunkBuf, { offset: offset, length: toRead });
-          if (readBytes <= 0) {
-            break;
-          }
-          fileIo.writeSync(tmpFile.fd, chunkBuf, { length: readBytes });
-          offset += readBytes;
-        }
-        fileIo.closeSync(tmpFile);
-        tmpFile = null;
-        formItem = {
-          name: 'file',
-          contentType: 'application/octet-stream',
-          remoteFileName: fileName,
-          filePath: tmpPath
-        };
-      } else {
-        const buffer = new ArrayBuffer(stat.size);
-        fileIo.readSync(srcFile.fd, buffer);
-        formItem = {
-          name: 'file',
-          contentType: 'application/octet-stream',
-          remoteFileName: fileName,
-          data: buffer
-        };
+      const cipher = await this.resolveCipher(cfg);
+      if (!cacheDir) {
+        return { ok: false, status: 'error', message: '缺少缓存目录，无法分块加密上传' };
       }
+
+      // Encrypt file into 1 MB HRENC1 AES-256-GCM frames on sandbox disk (zero full-file RAM spike)
+      encTmpPath = `${cacheDir}/hr_enc_up_${Date.now()}_${Math.floor(Math.random() * 100000)}.bin`;
+      await encryptFileToTemp(srcFile.fd, stat.size, encTmpPath, cipher.keyBytes);
 
       const resp = await req.request(`${this.baseUrl(cfg)}/api/hub/file`, {
         method: http.RequestMethod.POST,
-        header: {
-          'Content-Type': 'multipart/form-data',
-          'X-Relay-Token': cfg.token.trim()
-        },
-        multiFormDataList: [formItem],
+        header: this.authHeaders(cfg, cipher, 'multipart/form-data'),
+        multiFormDataList: [
+          {
+            name: 'file',
+            contentType: 'application/octet-stream',
+            remoteFileName: fileName,
+            filePath: encTmpPath
+          }
+        ],
         connectTimeout: 15000,
         readTimeout: 60000
       });
-      return this.parseActionResponse(resp, `已发送文件到 Windows：${fileName}`);
+      return await this.parseActionResponse(resp, cipher.keyBytes, `已加密发送文件到 Windows：${fileName}`);
     } catch (e) {
       return { ok: false, status: 'error', message: `读取或上传文件失败: ${JSON.stringify(e)}` };
     } finally {
-      if (tmpFile) {
-        try {
-          fileIo.closeSync(tmpFile);
-        } catch (_err) {
-        }
-      }
       if (srcFile) {
         try {
           fileIo.closeSync(srcFile);
         } catch (_err) {
         }
       }
-      if (tmpPath.length > 0) {
+      if (encTmpPath.length > 0) {
         try {
-          fileIo.unlinkSync(tmpPath);
+          fileIo.unlinkSync(encTmpPath);
         } catch (_err) {
         }
       }
@@ -311,17 +351,19 @@ export class RelayClient {
   }
 
   /**
-   * Stream-download a remote hub file directly to a local sandbox path using X-Relay-Token header.
+   * Stream-download an encrypted hub file (HRENC1) using X-Relay-Token + AES-256-GCM and decrypt chunk-by-chunk to destPath.
    */
   async downloadFileToPath(cfg: RelayConfig, itemId: string, destPath: string): Promise<boolean> {
     const req = http.createHttp();
-    const partPath = `${destPath}.part`;
+    const encPartPath = `${destPath}.enc.part`;
+    const plainPartPath = `${destPath}.plain.part`;
     let outFile: fileIo.File | null = null;
     let totalWritten = 0;
     let failed = false;
     try {
+      const cipher = await this.resolveCipher(cfg);
       outFile = fileIo.openSync(
-        partPath,
+        encPartPath,
         fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
       );
       req.on('dataReceive', (chunk: ArrayBuffer) => {
@@ -329,7 +371,7 @@ export class RelayClient {
           return;
         }
         totalWritten += chunk.byteLength;
-        if (totalWritten > MAX_HUB_FILE_BYTES) {
+        if (totalWritten > MAX_HUB_FILE_BYTES + 2 * 1024 * 1024) {
           failed = true;
           return;
         }
@@ -344,9 +386,7 @@ export class RelayClient {
         `${this.baseUrl(cfg)}/api/hub/file/${encodeURIComponent(itemId)}`,
         {
           method: http.RequestMethod.GET,
-          header: {
-            'X-Relay-Token': cfg.token.trim()
-          },
+          header: this.authHeaders(cfg, cipher),
           connectTimeout: 15000,
           readTimeout: 60000
         }
@@ -357,28 +397,31 @@ export class RelayClient {
         outFile = null;
       }
 
-      if (code === 200 && !failed && totalWritten > 0) {
-        fileIo.renameSync(partPath, destPath);
-        return true;
+      if (code !== 200 || failed || totalWritten <= 0) {
+        return false;
       }
-      try {
-        fileIo.unlinkSync(partPath);
-      } catch (_e) {
+
+      const decryptedOk = await decryptEncryptedFile(encPartPath, plainPartPath, cipher.keyBytes);
+      if (decryptedOk) {
+        fileIo.renameSync(plainPartPath, destPath);
+        return true;
       }
       return false;
     } catch (_e) {
+      return false;
+    } finally {
       if (outFile) {
         try {
           fileIo.closeSync(outFile);
         } catch (_err) {
         }
       }
-      try {
-        fileIo.unlinkSync(partPath);
-      } catch (_err) {
+      for (const p of [encPartPath, plainPartPath]) {
+        try {
+          fileIo.unlinkSync(p);
+        } catch (_err) {
+        }
       }
-      return false;
-    } finally {
       req.off('dataReceive');
       req.destroy();
     }
@@ -392,22 +435,24 @@ export class RelayClient {
   async fetchSyncData(cfg: RelayConfig): Promise<HubSyncData> {
     const req = http.createHttp();
     try {
+      const cipher = await this.resolveCipher(cfg);
       const resp = await req.request(`${this.baseUrl(cfg)}/api/hub`, {
         method: http.RequestMethod.GET,
-        header: {
-          'X-Relay-Token': cfg.token.trim()
-        },
+        header: this.authHeaders(cfg, cipher),
         connectTimeout: 6000,
         readTimeout: 6000
       });
-      if (resp.responseCode === 200 && typeof resp.result === 'string') {
-        const parsed = JSON.parse(resp.result) as Record<string, Object>;
-        const items = parsed['items'] as HubRecord[];
-        const otps = parsed['otps'] as OtpHistoryItem[];
-        return {
-          items: Array.isArray(items) ? items : [],
-          otps: Array.isArray(otps) ? otps : []
-        };
+      if (resp.responseCode === 200) {
+        const plainStr = await this.decodeResponseJson(resp.result, cipher.keyBytes);
+        if (plainStr.length > 0) {
+          const parsed = JSON.parse(plainStr) as Record<string, Object>;
+          const items = parsed['items'] as HubRecord[];
+          const otps = parsed['otps'] as OtpHistoryItem[];
+          return {
+            items: Array.isArray(items) ? items : [],
+            otps: Array.isArray(otps) ? otps : []
+          };
+        }
       }
       return { items: [], otps: [] };
     } catch (_e) {

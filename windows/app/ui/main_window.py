@@ -9,19 +9,22 @@ Claude-palette MainWindow for HarmonyRelay Windows:
 
 from __future__ import annotations
 
+import ctypes
 import io
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Callable
 
 import qrcode
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QCursor, QDragEnterEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -41,8 +44,10 @@ from PySide6.QtWidgets import (
 
 from ..autostart import is_autostart_enabled, set_autostart
 from ..config import AppConfig, get_local_lan_ip
+from ..diagnostics import DiagnosticItem, request_allow_firewall_ports, run_diagnostics
 from ..hdc_watcher import HdcOtpWatcher
 from ..lan_server import LanRelayServer
+from ..network import list_lan_adapters
 from ..storage import FileTooLargeError, MAX_HUB_FILE_BYTES, RelayStore
 from .design import (
     NavRailButton,
@@ -59,6 +64,7 @@ from .hub_popup import copy_hub_item_to_clipboard, reveal_file_in_explorer
 class MainWindow(QMainWindow):
     manual_pull_finished = Signal(bool, str)
     pc_files_staged = Signal(int, list)
+    diagnostics_finished = Signal(list)
     theme_changed = Signal(bool)
 
     def __init__(
@@ -91,12 +97,19 @@ class MainWindow(QMainWindow):
 
         self.manual_pull_finished.connect(self._on_manual_pull_done)
         self.pc_files_staged.connect(self._on_pc_files_staged)
+        self.diagnostics_finished.connect(self._on_diagnostics_done)
+
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.timeout.connect(self._on_system_wake_debounced)
 
         self._build_ui()
         self._apply_theme()
         self.refresh_hub()
         self.refresh_otps()
+        self._refresh_network_adapters()
         self._refresh_qr()
+        self.refresh_trusted_devices()
 
     def _build_ui(self) -> None:
         outer_host = QWidget()
@@ -390,8 +403,8 @@ class MainWindow(QMainWindow):
         qr_card = QFrame()
         qr_card.setObjectName("Card")
         ql = QVBoxLayout(qr_card)
-        ql.setContentsMargins(24, 24, 24, 24)
-        ql.setSpacing(12)
+        ql.setContentsMargins(20, 18, 20, 18)
+        ql.setSpacing(10)
         ql.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         qt = QLabel("手机扫码配对")
@@ -400,38 +413,57 @@ class MainWindow(QMainWindow):
 
         self.qr_label = QLabel()
         self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.qr_label.setStyleSheet("background: #FFFFFF; border-radius: 10px; padding: 10px;")
+        self.qr_label.setStyleSheet("background: #FFFFFF; border-radius: 10px; padding: 8px;")
         ql.addWidget(self.qr_label)
 
         self.lan_url_label = QLabel()
         self.lan_url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lan_url_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lan_url_label.setStyleSheet("color: #D97757; font-weight: 600; font-size: 12.5px;")
+        self.lan_url_label.setStyleSheet("color: #D97757; font-weight: 600; font-size: 12px;")
         ql.addWidget(self.lan_url_label)
 
-        qh = QLabel("鸿蒙 App 点击「扫码配对」或用手机浏览器扫码，\n同一家庭 Wi-Fi 下即可同步中转站与验证码。")
+        # Smart multi-adapter selector (filters VPN/TUN/virtual NICs automatically)
+        nic_row = QHBoxLayout()
+        nic_row.setSpacing(6)
+        self.ip_combo = QComboBox()
+        self.ip_combo.setMinimumHeight(30)
+        self.ip_combo.currentIndexChanged.connect(self._on_ip_combo_changed)
+        nic_row.addWidget(self.ip_combo, 1)
+
+        btn_refresh_nic = QPushButton("刷新")
+        btn_refresh_nic.setObjectName("OutlineBtn")
+        btn_refresh_nic.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_refresh_nic.clicked.connect(self._on_refresh_nic_clicked)
+        nic_row.addWidget(btn_refresh_nic)
+        ql.addLayout(nic_row)
+
+        qh = QLabel("扫码自动交换端到端加密密钥 · 换 IP 支持 UDP 自动发现重连")
         qh.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        qh.setStyleSheet("color: #6B655D; font-size: 12px;")
+        qh.setWordWrap(True)
+        qh.setStyleSheet("color: #6B655D; font-size: 11.5px;")
         ql.addWidget(qh)
         ql.addStretch(1)
         cards.addWidget(qr_card, 5)
 
+        right_col = QVBoxLayout()
+        right_col.setSpacing(12)
+
         hdc_card = QFrame()
         hdc_card.setObjectName("Card")
         hl = QVBoxLayout(hdc_card)
-        hl.setContentsMargins(24, 24, 24, 24)
-        hl.setSpacing(14)
+        hl.setContentsMargins(20, 16, 20, 16)
+        hl.setSpacing(10)
 
         ht = QLabel("鸿蒙无线调试 (Wi-Fi HDC)")
-        ht.setStyleSheet("font-size: 15px; font-weight: 700;")
+        ht.setStyleSheet("font-size: 14.5px; font-weight: 700;")
         hl.addWidget(ht)
 
         hd = QLabel(
-            "填写手机开发者选项中「无线调试」的 IP 和端口，建立局域网 HDC 连接后，\n"
+            "填写手机「无线调试」的 IP 和端口，建立局域网 HDC 连接后，\n"
             "即使清掉手机后台，新验证码仍会自动弹出底部胶囊。"
         )
         hd.setWordWrap(True)
-        hd.setStyleSheet("color: #6B655D; font-size: 12.5px;")
+        hd.setStyleSheet("color: #6B655D; font-size: 12px;")
         hl.addWidget(hd)
 
         row = QHBoxLayout()
@@ -446,8 +478,52 @@ class MainWindow(QMainWindow):
         btn_conn.clicked.connect(self._connect_wifi_clicked)
         row.addWidget(btn_conn)
         hl.addLayout(row)
-        hl.addStretch(1)
-        cards.addWidget(hdc_card, 5)
+
+        diag_row = QHBoxLayout()
+        diag_row.setSpacing(8)
+        btn_diag = QPushButton("网络与防火墙自检")
+        btn_diag.setObjectName("SoftBtn")
+        btn_diag.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_diag.clicked.connect(self._run_diagnostics_clicked)
+        diag_row.addWidget(btn_diag, 1)
+
+        btn_fw = QPushButton("放行防火墙端口")
+        btn_fw.setObjectName("OutlineBtn")
+        btn_fw.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_fw.clicked.connect(self._allow_firewall_clicked)
+        diag_row.addWidget(btn_fw, 1)
+        hl.addLayout(diag_row)
+        right_col.addWidget(hdc_card)
+
+        trust_card = QFrame()
+        trust_card.setObjectName("Card")
+        tl = QVBoxLayout(trust_card)
+        tl.setContentsMargins(20, 14, 20, 14)
+        tl.setSpacing(8)
+
+        tr_hdr = QHBoxLayout()
+        tt = QLabel("已信任设备")
+        tt.setStyleSheet("font-size: 14.5px; font-weight: 700;")
+        tr_hdr.addWidget(tt, 1)
+        btn_ref_dev = QPushButton("刷新")
+        btn_ref_dev.setObjectName("OutlineBtn")
+        btn_ref_dev.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_ref_dev.clicked.connect(self.refresh_trusted_devices)
+        tr_hdr.addWidget(btn_ref_dev)
+        tl.addLayout(tr_hdr)
+
+        dev_scroll = QScrollArea()
+        dev_scroll.setWidgetResizable(True)
+        dev_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        dev_inner = QWidget()
+        self.trusted_devices_layout = QVBoxLayout(dev_inner)
+        self.trusted_devices_layout.setContentsMargins(0, 0, 0, 0)
+        self.trusted_devices_layout.setSpacing(6)
+        dev_scroll.setWidget(dev_inner)
+        tl.addWidget(dev_scroll, 1)
+        right_col.addWidget(trust_card, 1)
+
+        cards.addLayout(right_col, 5)
 
         lay.addLayout(cards, 1)
         return page
@@ -506,13 +582,21 @@ class MainWindow(QMainWindow):
         self.sw_hdc = ToggleSwitch(self.config.hdc_watcher_enabled, self.theme)
         self.sw_autocopy = ToggleSwitch(self.config.auto_copy_otp, self.theme)
         self.sw_autostart = ToggleSwitch(is_autostart_enabled(), self.theme)
-        self._switches = [self.sw_enabled, self.sw_hdc, self.sw_autocopy, self.sw_autostart]
+        self.sw_require_enc = ToggleSwitch(self.config.require_encryption, self.theme)
+        self._switches = [
+            self.sw_enabled,
+            self.sw_hdc,
+            self.sw_autocopy,
+            self.sw_autostart,
+            self.sw_require_enc,
+        ]
 
         for label, desc, sw in (
             ("接收与转发总开关", "关闭后暂停局域网接收与验证码弹出", self.sw_enabled),
             ("Wi-Fi / USB HDC 后台监听", "监听短信到达事件并自动提取验证码", self.sw_hdc),
             ("收到验证码时自动写入剪贴板", "除弹出底部胶囊外，同时自动复制", self.sw_autocopy),
             ("Windows 开机自动启动（静默）", "随系统启动并最小化到右下角托盘", self.sw_autostart),
+            ("仅允许加密客户端连接", "开启后拒绝明文浏览器网页桥，仅允许端到端加密 App", self.sw_require_enc),
         ):
             r = QHBoxLayout()
             col = QVBoxLayout()
@@ -770,18 +854,133 @@ class MainWindow(QMainWindow):
 
         self.otp_cards_layout.addStretch(1)
 
+    def _refresh_network_adapters(self) -> None:
+        if not hasattr(self, "ip_combo"):
+            return
+        adapters = list_lan_adapters()
+        best = get_local_lan_ip("")
+        self.ip_combo.blockSignals(True)
+        self.ip_combo.clear()
+        self.ip_combo.addItem(f"自动优选 ({best})", "")
+        selected_idx = 0
+        for idx, ad in enumerate(adapters, start=1):
+            self.ip_combo.addItem(ad.label, ad.ip)
+            if self.config.preferred_ip and ad.ip == self.config.preferred_ip:
+                selected_idx = idx
+        self.ip_combo.setCurrentIndex(selected_idx)
+        self.ip_combo.blockSignals(False)
+
+    def _on_ip_combo_changed(self, _index: int) -> None:
+        chosen_ip = str(self.ip_combo.currentData() or "").strip()
+        if chosen_ip != self.config.preferred_ip:
+            self.config.preferred_ip = chosen_ip
+            self.config.save()
+            self._refresh_qr()
+            self.set_log(f"已切换配对网卡 IP：{get_local_lan_ip(self.config.preferred_ip)}")
+
+    def _on_refresh_nic_clicked(self) -> None:
+        self._refresh_network_adapters()
+        self._refresh_qr()
+        self.set_log(f"已刷新局域网网卡，当前使用：{get_local_lan_ip(self.config.preferred_ip)}")
+
+    def refresh_trusted_devices(self) -> None:
+        if not hasattr(self, "trusted_devices_layout"):
+            return
+        while self.trusted_devices_layout.count():
+            child = self.trusted_devices_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+
+        trust_store = getattr(self.server, "trust_store", None)
+        devices = trust_store.list_devices() if trust_store else []
+        if not devices:
+            empty = QLabel("暂无已配对设备 · 手机扫码或连接后将自动登记于此")
+            empty.setWordWrap(True)
+            empty.setStyleSheet(f"color: {self.theme.text_muted}; font-size: 12px; padding: 8px 0;")
+            self.trusted_devices_layout.addWidget(empty)
+            self.trusted_devices_layout.addStretch(1)
+            return
+
+        for dev in devices[:8]:
+            row_card = QFrame()
+            row_card.setObjectName("HubItemCard")
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(10, 7, 10, 7)
+            rl.setSpacing(8)
+
+            info = QVBoxLayout()
+            info.setSpacing(1)
+            badge = "已撤销" if dev.revoked else ("加密" if dev.encrypted else "明文")
+            title = QLabel(f"{dev.device_name}  [{badge}]")
+            title.setStyleSheet("font-weight: 600; font-size: 12px;")
+            sub = QLabel(f"{dev.last_ip} · {time.strftime('%m-%d %H:%M', time.localtime(dev.last_seen))}")
+            sub.setStyleSheet(f"color: {self.theme.text_muted}; font-size: 11px;")
+            info.addWidget(title)
+            info.addWidget(sub)
+            rl.addLayout(info, 1)
+
+            btn_toggle = QPushButton("恢复" if dev.revoked else "撤销")
+            btn_toggle.setObjectName("OutlineBtn" if dev.revoked else "DangerBtn")
+            btn_toggle.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_toggle.clicked.connect(
+                lambda _c=False, did=dev.device_id, rev=not dev.revoked: self._toggle_device_revoke(did, rev)
+            )
+            rl.addWidget(btn_toggle)
+            self.trusted_devices_layout.addWidget(row_card)
+        self.trusted_devices_layout.addStretch(1)
+
+    def _toggle_device_revoke(self, device_id: str, revoked: bool) -> None:
+        trust_store = getattr(self.server, "trust_store", None)
+        if trust_store and trust_store.set_revoked(device_id, revoked):
+            self.refresh_trusted_devices()
+            self.set_log("已撤销该设备访问权限" if revoked else "已恢复该设备信任状态")
+
+    def _run_diagnostics_clicked(self) -> None:
+        self.set_log("正在执行网络、防火墙与 HDC 自检...")
+
+        def _worker() -> None:
+            trust_store = getattr(self.server, "trust_store", None)
+            res = run_diagnostics(self.config, self.watcher, trust_store)
+            self.diagnostics_finished.emit(res)
+
+        threading.Thread(target=_worker, daemon=True, name="HarmonyRelay-Diag").start()
+
+    def _on_diagnostics_done(self, items: list) -> None:
+        lines: list[str] = []
+        all_ok = True
+        for item in items:
+            if not isinstance(item, DiagnosticItem):
+                continue
+            mark = "✔" if item.ok else "✘"
+            if not item.ok:
+                all_ok = False
+            lines.append(f"{mark} {item.name}：{item.summary}")
+            if item.detail:
+                lines.append(f"    {item.detail}")
+        self.set_log("网络与防火墙自检完成（全部正常）" if all_ok else "网络与防火墙自检发现待处理项")
+        QMessageBox.information(self, "网络与防火墙自检结果", "\n".join(lines))
+
+    def _allow_firewall_clicked(self) -> None:
+        ok, msg = request_allow_firewall_ports(self.config.port)
+        self.set_log(msg)
+        if ok:
+            QMessageBox.information(self, "防火墙放行", msg)
+        else:
+            QMessageBox.warning(self, "防火墙放行", msg)
+
     def _refresh_qr(self) -> None:
-        ip = get_local_lan_ip()
-        url = f"http://{ip}:{self.config.port}/?token={self.config.token}"
-        self.lan_url_label.setText(f"{url}\n安全口令：{self.config.token}")
+        ip = get_local_lan_ip(self.config.preferred_ip)
+        display_url = f"http://{ip}:{self.config.port}/?token={self.config.token}"
+        qr_url = f"{display_url}&k={self.config.e2ee_key}"
+        self.lan_url_label.setText(f"{display_url}\n安全口令：{self.config.token}")
         qr = qrcode.QRCode(box_size=5, border=2)
-        qr.add_data(url)
+        qr.add_data(qr_url)
         qr.make(fit=True)
         img = qr.make_image(fill_color="#141413", back_color="#FFFFFF").convert("RGB")
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         qimg = QImage.fromData(buf.getvalue(), "PNG")
-        self.qr_label.setPixmap(QPixmap.fromImage(qimg).scaled(190, 190, Qt.AspectRatioMode.KeepAspectRatio))
+        self.qr_label.setPixmap(QPixmap.fromImage(qimg).scaled(176, 176, Qt.AspectRatioMode.KeepAspectRatio))
 
     # ==================== ACTIONS ====================
     def _select_hub(self, item_id: str) -> None:
@@ -961,6 +1160,7 @@ class MainWindow(QMainWindow):
         self.config.popup_duration_sec = self.duration_spin.value()
         self.config.wifi_target = self.wifi_edit.text().strip()
         self.config.autostart = self.sw_autostart.isChecked()
+        self.config.require_encryption = self.sw_require_enc.isChecked()
         chosen_dir = self.download_dir_edit.text().strip()
         if chosen_dir:
             self.config.download_dir = chosen_dir
@@ -989,6 +1189,33 @@ class MainWindow(QMainWindow):
             self.store.add_hub_text(md.text(), direction="pc_to_phone")
             self.refresh_hub()
             self.set_log("已通过拖拽添加到中转站")
+
+    def nativeEvent(self, eventType, message):
+        # Detect Windows sleep/hibernate resume (WM_POWERBROADCAST = 0x0218)
+        if sys.platform == "win32" and bytes(eventType) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                class _MSG(ctypes.Structure):
+                    _fields_ = [
+                        ("hwnd", ctypes.c_void_p),
+                        ("message", ctypes.c_uint),
+                        ("wParam", ctypes.c_size_t),
+                        ("lParam", ctypes.c_ssize_t),
+                        ("time", ctypes.c_uint32),
+                        ("pt_x", ctypes.c_long),
+                        ("pt_y", ctypes.c_long),
+                    ]
+                msg = _MSG.from_address(int(message))
+                if msg.message == 0x0218 and msg.wParam in (0x0012, 0x0007):
+                    # Wait 2.5s for Wi-Fi adapter to re-associate before refreshing & reconnecting HDC
+                    self._resume_timer.start(2500)
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def _on_system_wake_debounced(self) -> None:
+        self._refresh_network_adapters()
+        self._refresh_qr()
+        self.watcher.handle_system_resume()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         event.ignore()

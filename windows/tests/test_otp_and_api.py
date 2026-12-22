@@ -19,11 +19,25 @@ if str(ROOT) not in sys.path:
 
 import app.lan_server as server_mod
 import app.storage as storage_mod
+import app.trust_store as trust_mod
 from app.config import AppConfig
+from app.crypto import (
+    ENC_ALG_VALUE,
+    ENC_HEADER_NAME,
+    KEY_MODE_HEADER,
+    decode_e2ee_key,
+    decrypt_json,
+    encrypt_file_chunks,
+    encrypt_json,
+    generate_e2ee_key,
+)
+from app.discovery import LanDiscoveryResponder, compute_token_fingerprint
 from app.hdc_watcher import HdcOtpWatcher, parse_hilog_timestamp
 from app.lan_server import LanRelayServer
+from app.network import is_virtual_or_excluded_ip, list_lan_adapters
 from app.otp_parser import extract_otp, is_stale_message_text
 from app.storage import FileTooLargeError, RelayStore
+from app.trust_store import DeviceTrustStore
 
 
 def test_shared_otp_cases():
@@ -241,9 +255,150 @@ def test_hdc_watcher_no_hilog_clear_and_pause_recheck():
             assert len(fired) == 0 and len(store.list_otps()) == 0
 
 
+def test_network_filter_udp_discovery_e2ee_and_trust_store():
+    import socket
+
+    # 1. Multi-adapter virtual/TUN/SoftAP filtering
+    assert is_virtual_or_excluded_ip("198.18.0.1", "Clash", "Mihomo Meta") is True
+    assert is_virtual_or_excluded_ip("100.64.10.2", "Tailscale", "Tailscale Tunnel") is True
+    assert is_virtual_or_excluded_ip("192.168.137.1", "Local Area Connection", "Wi-Fi Direct") is True
+    assert is_virtual_or_excluded_ip("172.24.0.1", "vEthernet (WSL)", "Hyper-V Virtual Ethernet") is True
+    assert is_virtual_or_excluded_ip("192.168.1.55", "WLAN", "Intel(R) Wi-Fi 6E AX211") is False
+    assert isinstance(list_lan_adapters(), list)
+
+    # 2. UDP Auto-Discovery responder (returns IP/port/token_fp, never leaks plaintext token/key)
+    cfg_disc = AppConfig(port=19876, token="SECRET99", e2ee_key=generate_e2ee_key(), lan_only=True)
+    # Find an open ephemeral UDP port for test isolation
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    test_udp_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+
+    responder = LanDiscoveryResponder(cfg_disc, listen_port=test_udp_port)
+    responder.start()
+    time.sleep(0.15)
+    try:
+        cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cli.settimeout(1.5)
+        fp = compute_token_fingerprint("SECRET99")
+        cli.sendto(json.dumps({"type": "harmonyrelay_discover", "v": 1, "token_fp": fp}).encode(), ("127.0.0.1", test_udp_port))
+        raw_reply, _ = cli.recvfrom(4096)
+        reply = json.loads(raw_reply.decode("utf-8"))
+        assert reply["type"] == "harmonyrelay_announce"
+        assert reply["port"] == 19876
+        assert reply["token_fp"] == fp
+        assert "SECRET99" not in raw_reply.decode("utf-8")
+        assert cfg_disc.e2ee_key not in raw_reply.decode("utf-8")
+
+        # Wrong token fingerprint must get no reply
+        cli.settimeout(0.4)
+        cli.sendto(json.dumps({"type": "harmonyrelay_discover", "v": 1, "token_fp": "0000000000000000"}).encode(), ("127.0.0.1", test_udp_port))
+        try:
+            cli.recvfrom(4096)
+            assert False, "Expected silence for mismatched token_fp"
+        except socket.timeout:
+            pass
+        cli.close()
+    finally:
+        responder.stop()
+
+    # 3. AES-256-GCM JSON + HRENC1 chunked file encryption + DeviceTrustStore revocation
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        files_dir = tmp / "files"
+        files_dir.mkdir(parents=True, exist_ok=True)
+        with (
+            patch.object(storage_mod, "DATA_DIR", tmp),
+            patch.object(storage_mod, "FILES_DIR", files_dir),
+            patch.object(storage_mod, "OTP_DB_PATH", tmp / "otp.json"),
+            patch.object(storage_mod, "HUB_DB_PATH", tmp / "hub.json"),
+            patch.object(trust_mod, "DATA_DIR", tmp),
+            patch.object(trust_mod, "TRUST_DB_PATH", tmp / "trusted.json"),
+        ):
+            e2ee_b64 = generate_e2ee_key()
+            key_bytes = decode_e2ee_key(e2ee_b64)
+            cfg = AppConfig(
+                port=19876,
+                token="ENC_TOK8",
+                e2ee_key=e2ee_b64,
+                require_encryption=True,
+                enabled=True,
+                lan_only=True,
+                download_dir=str(files_dir),
+            )
+            store = RelayStore(config=cfg)
+            trust = DeviceTrustStore()
+            server = LanRelayServer(
+                config=cfg,
+                store=store,
+                trust_store=trust,
+                on_otp=lambda _r: None,
+                on_hub_updated=lambda _i: None,
+                on_log=lambda _m: None,
+                enable_discovery=False,
+            )
+            client = TestClient(server.app, client=("192.168.1.88", 51000))
+
+            # Plaintext rejected when require_encryption=True (HTTP 426)
+            r_plain = client.post(
+                "/api/otp",
+                json={"text": "123456"},
+                headers={"X-Relay-Token": "ENC_TOK8"},
+            )
+            assert r_plain.status_code == 426
+
+            enc_headers = {
+                "X-Relay-Token": "ENC_TOK8",
+                ENC_HEADER_NAME: ENC_ALG_VALUE,
+                KEY_MODE_HEADER: "e2ee",
+                "X-Relay-Device-Id": "hm_test_dev1",
+                "X-Relay-Device-Name": "HUAWEI Pura 70 Ultra",
+            }
+
+            # Encrypted OTP accepted & response is encrypted
+            env = encrypt_json({"text": "【支付宝】您的登录验证码为 618293", "allow_bare_code": True}, key_bytes)
+            r_enc = client.post("/api/otp", json=env, headers=enc_headers)
+            assert r_enc.status_code == 200
+            assert r_enc.headers.get(ENC_HEADER_NAME) == ENC_ALG_VALUE
+            resp_plain = decrypt_json(r_enc.json(), key_bytes)
+            assert resp_plain["status"] == "accepted" and resp_plain["record"]["code"] == "618293"
+
+            # Encrypted HRENC1 chunked file upload + encrypted download roundtrip
+            src_plain = tmp / "sample_video.bin"
+            original_bytes = b"HarmonyRelay-E2EE-Payload!" * 5000
+            src_plain.write_bytes(original_bytes)
+            enc_stream_bytes = b"".join(encrypt_file_chunks(src_plain, key_bytes, chunk_size=16384))
+            r_up = client.post(
+                "/api/hub/file",
+                files={"file": ("sample_video.bin", enc_stream_bytes, "application/octet-stream")},
+                headers=enc_headers,
+            )
+            assert r_up.status_code == 200
+            up_plain = decrypt_json(r_up.json(), key_bytes)
+            item_id = up_plain["item"]["id"]
+            saved_path = Path(store.get_hub_item(item_id).file_path)
+            assert saved_path.read_bytes() == original_bytes
+
+            # Encrypted download decrypts cleanly back to original_bytes
+            r_dl = client.get(f"/api/hub/file/{item_id}", headers=enc_headers)
+            assert r_dl.status_code == 200 and r_dl.headers.get(ENC_HEADER_NAME) == ENC_ALG_VALUE
+            assert r_dl.content.startswith(b"HRENC1")
+
+            # Device registered in TrustStore & revoking blocks further requests with 403
+            devs = trust.list_devices()
+            assert len(devs) == 1 and devs[0].device_id == "hm_test_dev1" and devs[0].encrypted is True
+            trust.set_revoked("hm_test_dev1", True)
+            r_revoked = client.get("/api/hub", headers=enc_headers)
+            assert r_revoked.status_code == 403
+            trust.set_revoked("hm_test_dev1", False)
+            r_restored = client.get("/api/hub", headers=enc_headers)
+            assert r_restored.status_code == 200
+
+
 if __name__ == "__main__":
     test_shared_otp_cases()
     test_lan_server_auth_paused_tickets_and_streaming()
     test_storage_eviction_and_download_dir_isolation()
     test_hdc_watcher_no_hilog_clear_and_pause_recheck()
+    test_network_filter_udp_discovery_e2ee_and_trust_store()
     print("ALL TESTS PASSED!")

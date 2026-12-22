@@ -195,16 +195,39 @@ def build_app_qss(t: ThemeTokens) -> str:
         background-color: {t.hover_fill};
         color: {t.text_primary};
     }}
-    QPushButton#DangerGhostBtn {{
+    QPushButton#DangerGhostBtn, QPushButton#DangerBtn {{
         background-color: transparent;
         color: #D14949;
         border: 1px solid rgba(209, 73, 73, 0.28);
         border-radius: 8px;
-        padding: 6px 12px;
+        padding: 5px 11px;
         font-weight: 500;
     }}
-    QPushButton#DangerGhostBtn:hover {{
+    QPushButton#DangerGhostBtn:hover, QPushButton#DangerBtn:hover {{
         background-color: rgba(209, 73, 73, 0.10);
+    }}
+    QComboBox {{
+        background-color: {t.input_bg};
+        color: {t.text_primary};
+        border: 1px solid {t.border_subtle};
+        border-radius: 8px;
+        padding: 5px 10px;
+        font-size: 12px;
+    }}
+    QComboBox:hover, QComboBox:focus {{
+        border-color: {t.brand};
+    }}
+    QComboBox::drop-down {{
+        border: none;
+        width: 22px;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {t.surface};
+        color: {t.text_primary};
+        border: 1px solid {t.border_subtle};
+        selection-background-color: {t.brand_soft};
+        selection-color: {t.brand};
+        outline: 0;
     }}
     QPushButton#SegBtn {{
         background-color: transparent;

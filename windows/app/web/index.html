@@ -120,11 +120,12 @@
     const params = new URLSearchParams(location.search);
     const tokenInput = document.getElementById('tokenInput');
     const urlToken = (params.get('token') || '').trim();
+    const urlKey = (params.get('k') || '').trim();
     const saved = urlToken || localStorage.getItem('hr_token') || '';
     tokenInput.value = saved;
     if (saved) localStorage.setItem('hr_token', saved);
-    if (urlToken && history.replaceState) {
-      // Remove long-lived token from address bar & browser history after saving locally
+    if ((urlToken || urlKey) && history.replaceState) {
+      // Remove long-lived token & encryption key from address bar & browser history immediately
       history.replaceState(null, '', location.pathname);
     }
     tokenInput.addEventListener('change', () => { localStorage.setItem('hr_token', tokenInput.value.trim()); loadHub(); });

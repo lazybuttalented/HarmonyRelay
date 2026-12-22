@@ -7,10 +7,14 @@ import json
 import os
 import secrets
 import shutil
-import socket
 import sys
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Optional
+
+from .crypto import generate_e2ee_key
+from .network import get_best_lan_ip
 
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "HarmonyRelay"
 CONFIG_PATH = APP_DIR / "config.json"
@@ -42,30 +46,19 @@ def detect_default_hdc() -> str:
     return "hdc"
 
 
-def get_local_lan_ip() -> str:
-    """Detect the computer's primary LAN IPv4 address."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("192.168.1.1", 80))
-            ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
-    except OSError:
-        pass
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
-                return ip
-    except OSError:
-        pass
-    return "127.0.0.1"
+def get_local_lan_ip(preferred_ip: Optional[str] = None) -> str:
+    """Detect the computer's best physical LAN IPv4 address (filtering VPN/TUN/virtual adapters)."""
+    return get_best_lan_ip(preferred_ip)
 
 
 @dataclass
 class AppConfig:
     port: int = 19876
     token: str = field(default_factory=lambda: secrets.token_hex(4).upper())
+    e2ee_key: str = field(default_factory=generate_e2ee_key)
+    device_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    preferred_ip: str = ""
+    require_encryption: bool = False
     enabled: bool = True
     hdc_watcher_enabled: bool = True
     hdc_path: str = field(default_factory=detect_default_hdc)
@@ -109,6 +102,12 @@ class AppConfig:
                 # Never allow an empty/whitespace token from a corrupted config
                 if not (cfg.token or "").strip():
                     cfg.token = secrets.token_hex(4).upper()
+                    changed = True
+                if not (cfg.e2ee_key or "").strip():
+                    cfg.e2ee_key = generate_e2ee_key()
+                    changed = True
+                if not (cfg.device_id or "").strip():
+                    cfg.device_id = uuid.uuid4().hex[:12]
                     changed = True
                 # Auto-fill detected hdc if previously unset
                 if not cfg.hdc_path or cfg.hdc_path == "hdc":

@@ -20,6 +20,7 @@ hiddenimports = [
     "multipart",
     "python_multipart",
     "PIL.Image",
+    "cryptography.hazmat.primitives.ciphers.aead",
 ]
 
 excludes = [
