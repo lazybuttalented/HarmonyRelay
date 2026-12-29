@@ -302,12 +302,12 @@ export class RelayClient {
     let srcFile: fileIo.File | null = null;
     let encTmpPath: string = '';
     try {
-      srcFile = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      const stat = fileIo.statSync(srcFile.fd);
-      if (stat.size <= 0) {
+      srcFile = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+      const size: number = (await fileIo.stat(srcFile.fd)).size;
+      if (size <= 0) {
         return { ok: false, status: 'error', message: '空文件无法发送' };
       }
-      if (stat.size > MAX_HUB_FILE_BYTES) {
+      if (size > MAX_HUB_FILE_BYTES) {
         const limitMb = Math.floor(MAX_HUB_FILE_BYTES / (1024 * 1024));
         return { ok: false, status: 'error', message: `文件超过 ${limitMb} MB 上限，无法发送` };
       }
@@ -323,7 +323,7 @@ export class RelayClient {
 
       // Encrypt file into 1 MB HRENC1 AES-256-GCM frames on sandbox disk (zero full-file RAM spike)
       encTmpPath = `${cacheDir}/hr_enc_up_${Date.now()}_${Math.floor(Math.random() * 100000)}.bin`;
-      await encryptFileToTemp(srcFile.fd, stat.size, encTmpPath, cipher.keyBytes);
+      await encryptFileToTemp(srcFile.fd, size, encTmpPath, cipher.keyBytes);
 
       const resp = await req.request(`${this.baseUrl(cfg)}/api/hub/file`, {
         method: http.RequestMethod.POST,
@@ -345,13 +345,13 @@ export class RelayClient {
     } finally {
       if (srcFile) {
         try {
-          fileIo.closeSync(srcFile);
+          await fileIo.close(srcFile);
         } catch (_err) {
         }
       }
       if (encTmpPath.length > 0) {
         try {
-          fileIo.unlinkSync(encTmpPath);
+          await fileIo.unlink(encTmpPath);
         } catch (_err) {
         }
       }

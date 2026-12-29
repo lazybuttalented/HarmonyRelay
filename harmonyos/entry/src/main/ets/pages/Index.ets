@@ -543,7 +543,7 @@ struct Index {
   private async saveImageToGallery(item: HubRecord): Promise<void> {
     this.statusText = `正在下载并保存到相册：${item.file_name}...`;
     const ctx = this.getHostCtx();
-    const tmpPath = `${ctx.cacheDir}/gallery_${item.id}.tmp`;
+    const tmpPath = `${ctx.cacheDir}/gallery_${item.id}_${Date.now()}_${Math.floor(Math.random() * 100000)}.tmp`;
     try {
       const ok = await this.client.downloadFileToPath(this.currentConfig(), item.id, tmpPath);
       if (!ok) {
@@ -556,30 +556,23 @@ struct Index {
 
       const phHelper = photoAccessHelper.getPhotoAccessHelper(ctx);
       const assetUri = await phHelper.createAsset(photoAccessHelper.PhotoType.IMAGE, ext);
-      const srcFile = fileIo.openSync(tmpPath, fileIo.OpenMode.READ_ONLY);
-      const dstFile = fileIo.openSync(assetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      const srcFile: fileIo.File = await fileIo.open(tmpPath, fileIo.OpenMode.READ_ONLY);
       try {
-        const stat = fileIo.statSync(srcFile.fd);
-        const buf = new ArrayBuffer(Math.min(1024 * 1024, Math.max(1, stat.size)));
-        let offset = 0;
-        while (offset < stat.size) {
-          const n = fileIo.readSync(srcFile.fd, buf, { offset: offset, length: Math.min(buf.byteLength, stat.size - offset) });
-          if (n <= 0) {
-            break;
-          }
-          fileIo.writeSync(dstFile.fd, buf, { length: n });
-          offset += n;
+        const dstFile: fileIo.File = await fileIo.open(assetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+        try {
+          await fileIo.copyFile(srcFile.fd, dstFile.fd);
+        } finally {
+          await fileIo.close(dstFile);
         }
       } finally {
-        fileIo.closeSync(dstFile);
-        fileIo.closeSync(srcFile);
+        await fileIo.close(srcFile);
       }
       this.statusText = `已保存到手机相册：${item.file_name}`;
     } catch (e) {
       this.statusText = `保存相册失败: ${JSON.stringify(e)}`;
     } finally {
       try {
-        fileIo.unlinkSync(tmpPath);
+        await fileIo.unlink(tmpPath);
       } catch (_err) {
       }
     }
