@@ -9,6 +9,8 @@ filters strictly for genuine OTP verification codes, and notifies the Windows po
 from __future__ import annotations
 
 import datetime
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -26,6 +28,7 @@ from .storage import OtpRecord, RelayStore
 
 SEEN_OTP_PATH = DATA_DIR / "seen_otps.json"
 SEEN_TTL_SECONDS = 24 * 3600  # Remember handled OTPs for 24h across restarts
+SEEN_DIGEST_PREFIX = "sha256:"
 
 _SMS_TRIGGER_TOKENS = (
     "com.ohos.mms",
@@ -90,43 +93,74 @@ class HdcOtpWatcher:
         self._scan_lock = threading.Lock()
         self.active_target: str = ""
 
+    def _code_digest(self, code: str) -> str:
+        clean = (code or "").strip()
+        secret = (
+            self.config.e2ee_key
+            or self.config.token
+            or self.config.device_id
+            or "harmonyrelay"
+        ).encode("utf-8")
+        digest = hmac.new(secret, f"hr-seen-otp-v1:{clean}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        return f"{SEEN_DIGEST_PREFIX}{digest}"
+
     def _load_seen_codes(self) -> dict[str, float]:
         now = time.time()
         seen: dict[str, float] = {}
-        # Seed from persistent seen file
+        migrated_legacy = False
+        # Seed from persistent seen file (auto-migrating any legacy plaintext keys to one-way digests)
         if SEEN_OTP_PATH.is_file():
             try:
                 raw = json.loads(SEEN_OTP_PATH.read_text(encoding="utf-8"))
-                for code, ts in raw.items():
+                for key, ts in raw.items():
+                    key_str = str(key)
+                    if not key_str.startswith(SEEN_DIGEST_PREFIX):
+                        migrated_legacy = True
                     if isinstance(ts, (int, float)) and now - ts < SEEN_TTL_SECONDS:
-                        seen[str(code)] = float(ts)
+                        if key_str.startswith(SEEN_DIGEST_PREFIX):
+                            seen[key_str] = max(seen.get(key_str, 0.0), float(ts))
+                        else:
+                            digest = self._code_digest(key_str)
+                            seen[digest] = max(seen.get(digest, 0.0), float(ts))
             except Exception:
                 pass
         # Also seed from recent OTP history so restarting the app NEVER re-pops old codes
         for rec in self.store.list_otps(100):
             if now - rec.created_at < SEEN_TTL_SECONDS:
-                seen[rec.code] = max(seen.get(rec.code, 0.0), rec.created_at)
+                digest = self._code_digest(rec.code)
+                seen[digest] = max(seen.get(digest, 0.0), rec.created_at)
+        if migrated_legacy:
+            self._write_seen_codes(seen)
         return seen
 
-    def _save_seen_codes(self) -> None:
+    def _write_seen_codes(self, data: dict[str, float]) -> None:
         try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            SEEN_OTP_PATH.write_text(
-                json.dumps(self._seen_codes, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            SEEN_OTP_PATH.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
+            tmp_path = SEEN_OTP_PATH.with_name(
+                f".{SEEN_OTP_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             )
+            try:
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, SEEN_OTP_PATH)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
         except Exception:
             pass
+
+    def _save_seen_codes(self) -> None:
+        self._write_seen_codes(self._seen_codes)
 
     def _mark_seen(self, code: str) -> None:
         now = time.time()
         self._seen_codes = {k: ts for k, ts in self._seen_codes.items() if now - ts < SEEN_TTL_SECONDS}
-        self._seen_codes[code] = now
+        self._seen_codes[self._code_digest(code)] = now
         self._save_seen_codes()
 
     def _is_seen(self, code: str) -> bool:
         now = time.time()
-        ts = self._seen_codes.get(code)
+        ts = self._seen_codes.get(self._code_digest(code))
         return ts is not None and (now - ts < SEEN_TTL_SECONDS)
 
     def _hdc_exe(self) -> str:
@@ -366,7 +400,7 @@ class HdcOtpWatcher:
                 self._hilog_proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,  # Discard stderr so an unread pipe buffer cannot block hdc
                     text=True,
                     encoding="utf-8",
                     errors="replace",
@@ -403,11 +437,17 @@ class HdcOtpWatcher:
     def _terminate_hilog(self) -> None:
         if self._hilog_proc:
             try:
+                if self._hilog_proc.stdout:
+                    self._hilog_proc.stdout.close()
+            except Exception:
+                pass
+            try:
                 self._hilog_proc.terminate()
                 self._hilog_proc.wait(timeout=2)
             except Exception:
                 try:
                     self._hilog_proc.kill()
+                    self._hilog_proc.wait(timeout=1)
                 except Exception:
                     pass
             self._hilog_proc = None

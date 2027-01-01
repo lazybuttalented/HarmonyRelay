@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import app.config as config_mod
+import app.hdc_watcher as hdc_mod
 import app.lan_server as server_mod
 import app.storage as storage_mod
 import app.trust_store as trust_mod
@@ -414,10 +415,144 @@ def test_network_filter_udp_discovery_e2ee_and_trust_store():
             assert cfg2.e2ee_key == cfg1.e2ee_key and cfg2.device_id == cfg1.device_id
 
 
+def test_trust_store_throttling_atomic_save_and_hdc_hardening():
+    import os
+
+    # 1. TrustStore 60s monotonic throttling + immediate flush on metadata change + shutdown flush + atomic rollback
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        trust_path = tmp / "trusted.json"
+        now = [1000.0]
+        mono = [100.0]
+
+        with (
+            patch.object(trust_mod, "DATA_DIR", tmp),
+            patch.object(trust_mod, "TRUST_DB_PATH", trust_path),
+            patch.object(trust_mod.time, "time", side_effect=lambda: now[0]),
+            patch.object(trust_mod.time, "monotonic", side_effect=lambda: mono[0]),
+        ):
+            trust = DeviceTrustStore()
+            save_calls = [0]
+            orig_save = trust._save_locked
+
+            def counted_save():
+                save_calls[0] += 1
+                orig_save()
+
+            trust._save_locked = counted_save
+
+            # First registration writes immediately
+            trust.touch_device("dev_a", "HUAWEI Mate", "192.168.1.10", False)
+            assert save_calls[0] == 1
+
+            # 10 repeated polls within 60s with unchanged metadata must NOT write to disk
+            for i in range(1, 11):
+                now[0] = 1000.0 + i * 2.5
+                mono[0] = 100.0 + i * 2.5
+                trust.touch_device("dev_a", "HUAWEI Mate", "192.168.1.10", False)
+            assert save_calls[0] == 1
+            assert trust.list_devices()[0].last_seen == 1025.0
+
+            # Metadata changes (IP / name / encrypted) flush immediately
+            now[0], mono[0] = 1030.0, 130.0
+            trust.touch_device("dev_a", "HUAWEI Mate", "192.168.1.20", False)
+            assert save_calls[0] == 2
+
+            now[0], mono[0] = 1032.0, 132.0
+            trust.touch_device("dev_a", "HUAWEI Pura", "192.168.1.20", False)
+            assert save_calls[0] == 3
+
+            now[0], mono[0] = 1035.0, 135.0
+            trust.touch_device("dev_a", "HUAWEI Pura", "192.168.1.20", True)
+            assert save_calls[0] == 4
+
+            # Tight boundary: 59.9s after last save (135.0 + 59.9) still must NOT write
+            now[0], mono[0] = 1094.9, 194.9
+            trust.touch_device("dev_a", "HUAWEI Pura", "192.168.1.20", True)
+            assert save_calls[0] == 4
+
+            # At >= 60.0s (135.0 + 60.0) with unchanged metadata, flushes once
+            now[0], mono[0] = 1095.0, 195.0
+            trust.touch_device("dev_a", "HUAWEI Pura", "192.168.1.20", True)
+            assert save_calls[0] == 5
+
+            # Shutdown flush persists pending dirty last_seen and is idempotent
+            now[0], mono[0] = 1098.0, 198.0
+            trust.touch_device("dev_a", "HUAWEI Pura", "192.168.1.20", True)
+            assert save_calls[0] == 5
+            trust.flush()
+            assert save_calls[0] == 6
+            trust.flush()
+            assert save_calls[0] == 6
+
+            # set_revoked flushes immediately
+            assert trust.set_revoked("dev_a", True) is True
+            assert save_calls[0] == 7
+            assert list(tmp.glob("*.tmp")) == []
+
+            # Atomic failure rollback: failed os.replace must preserve existing trusted.json and leave no .tmp
+            prev_raw = trust_path.read_text(encoding="utf-8")
+            with patch.object(os, "replace", side_effect=OSError("disk full")):
+                try:
+                    orig_save()
+                    assert False, "Expected OSError"
+                except OSError:
+                    pass
+            assert trust_path.read_text(encoding="utf-8") == prev_raw
+            assert list(tmp.glob("*.tmp")) == []
+
+    # 2. HdcOtpWatcher: stderr=DEVNULL (no pipe deadlock) & keyed hashed seen_otps.json + legacy migration
+    watcher_src = (ROOT / "app" / "hdc_watcher.py").read_text(encoding="utf-8")
+    assert "stderr=subprocess.DEVNULL" in watcher_src
+    assert "stderr=subprocess.PIPE" not in watcher_src
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        seen_path = tmp / "seen_otps.json"
+        with (
+            patch.object(storage_mod, "DATA_DIR", tmp),
+            patch.object(storage_mod, "FILES_DIR", tmp / "files"),
+            patch.object(storage_mod, "OTP_DB_PATH", tmp / "otp.json"),
+            patch.object(storage_mod, "HUB_DB_PATH", tmp / "hub.json"),
+            patch.object(hdc_mod, "DATA_DIR", tmp),
+            patch.object(hdc_mod, "SEEN_OTP_PATH", seen_path),
+        ):
+            cfg = AppConfig(token="TOK12345", e2ee_key=generate_e2ee_key())
+            store = RelayStore(config=cfg)
+            watcher = HdcOtpWatcher(cfg, store, on_otp=lambda _: None, on_status=lambda _: None, on_log=lambda _: None)
+
+            watcher._mark_seen("849261")
+            assert watcher._is_seen("849261") is True
+            assert watcher._is_seen("111111") is False
+
+            raw_text = seen_path.read_text(encoding="utf-8")
+            assert "849261" not in raw_text
+            parsed_seen = json.loads(raw_text)
+            assert parsed_seen and all(k.startswith("sha256:") for k in parsed_seen.keys())
+            assert list(tmp.glob("*.tmp")) == []
+
+            # Reloading with same config recognizes hashed entry
+            watcher2 = HdcOtpWatcher(cfg, store, on_otp=lambda _: None, on_status=lambda _: None, on_log=lambda _: None)
+            assert watcher2._is_seen("849261") is True
+
+            # Legacy plaintext seen_otps.json (both fresh and expired >24h) is scrubbed on startup
+            seen_path.write_text(
+                json.dumps({"654321": time.time(), "999888": time.time() - 48 * 3600}),
+                encoding="utf-8",
+            )
+            watcher3 = HdcOtpWatcher(cfg, store, on_otp=lambda _: None, on_status=lambda _: None, on_log=lambda _: None)
+            assert watcher3._is_seen("654321") is True
+            assert watcher3._is_seen("999888") is False
+            migrated_raw = seen_path.read_text(encoding="utf-8")
+            assert "654321" not in migrated_raw and "999888" not in migrated_raw
+            assert any(k.startswith("sha256:") for k in json.loads(migrated_raw).keys())
+
+
 if __name__ == "__main__":
     test_shared_otp_cases()
     test_lan_server_auth_paused_tickets_and_streaming()
     test_storage_eviction_and_download_dir_isolation()
     test_hdc_watcher_no_hilog_clear_and_pause_recheck()
     test_network_filter_udp_discovery_e2ee_and_trust_store()
+    test_trust_store_throttling_atomic_save_and_hdc_hardening()
     print("ALL TESTS PASSED!")

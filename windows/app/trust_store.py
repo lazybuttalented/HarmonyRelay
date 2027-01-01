@@ -8,6 +8,7 @@ and allows instant revocation from Windows UI (revoked devices receive HTTP 403 
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -16,6 +17,7 @@ from typing import List, Optional
 from .config import DATA_DIR
 
 TRUST_DB_PATH = DATA_DIR / "trusted_devices.json"
+TOUCH_SAVE_INTERVAL_SECONDS = 60.0
 
 
 @dataclass
@@ -32,6 +34,8 @@ class TrustedDevice:
 class DeviceTrustStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._last_save_mono: Optional[float] = None
+        self._dirty: bool = False
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self._devices: dict[str, TrustedDevice] = {}
         self._load()
@@ -50,12 +54,18 @@ class DeviceTrustStore:
             self._devices = {}
 
     def _save_locked(self) -> None:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        TRUST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         ordered = sorted(self._devices.values(), key=lambda d: -d.last_seen)
-        TRUST_DB_PATH.write_text(
-            json.dumps([asdict(d) for d in ordered], ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        payload = json.dumps([asdict(d) for d in ordered], ensure_ascii=False, indent=2)
+        tmp_path = TRUST_DB_PATH.with_name(
+            f".{TRUST_DB_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, TRUST_DB_PATH)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def is_revoked(self, device_id: Optional[str]) -> bool:
         cid = (device_id or "").strip()
@@ -75,15 +85,31 @@ class DeviceTrustStore:
         cid = (device_id or "").strip()[:64]
         if not cid:
             return None
-        cname = (device_name or "").strip()[:48] or "局域网设备"
-        now = time.time()
+        raw_name = (device_name or "").strip()
+        cname = raw_name[:48] or "局域网设备"
         with self._lock:
+            now = time.time()
+            mono = time.monotonic()
             existing = self._devices.get(cid)
             if existing:
-                existing.device_name = cname if device_name else existing.device_name
-                existing.last_ip = client_ip or existing.last_ip
+                new_name = cname if raw_name else existing.device_name
+                new_ip = client_ip or existing.last_ip
+                new_encrypted = encrypted or existing.encrypted
+                meta_changed = (
+                    new_name != existing.device_name
+                    or new_ip != existing.last_ip
+                    or new_encrypted != existing.encrypted
+                )
+                existing.device_name = new_name
+                existing.last_ip = new_ip
                 existing.last_seen = now
-                existing.encrypted = encrypted or existing.encrypted
+                existing.encrypted = new_encrypted
+                self._dirty = True
+                should_save = (
+                    meta_changed
+                    or self._last_save_mono is None
+                    or (mono - self._last_save_mono >= TOUCH_SAVE_INTERVAL_SECONDS)
+                )
                 dev = existing
             else:
                 dev = TrustedDevice(
@@ -96,7 +122,12 @@ class DeviceTrustStore:
                     revoked=False,
                 )
                 self._devices[cid] = dev
-            self._save_locked()
+                self._dirty = True
+                should_save = True
+            if should_save:
+                self._save_locked()
+                self._last_save_mono = mono
+                self._dirty = False
             return dev
 
     def list_devices(self) -> List[TrustedDevice]:
@@ -110,6 +141,8 @@ class DeviceTrustStore:
                 return False
             dev.revoked = revoked
             self._save_locked()
+            self._last_save_mono = time.monotonic()
+            self._dirty = False
             return True
 
     def remove_device(self, device_id: str) -> bool:
@@ -117,5 +150,16 @@ class DeviceTrustStore:
             if device_id in self._devices:
                 del self._devices[device_id]
                 self._save_locked()
+                self._last_save_mono = time.monotonic()
+                self._dirty = False
                 return True
             return False
+
+    def flush(self) -> None:
+        """Persist any pending throttled last_seen updates before shutdown."""
+        with self._lock:
+            if not self._dirty:
+                return
+            self._save_locked()
+            self._last_save_mono = time.monotonic()
+            self._dirty = False

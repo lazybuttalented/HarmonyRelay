@@ -590,6 +590,10 @@ class LanRelayServer:
             self._thread.join(timeout=2.0)
         self._server = None
         self._thread = None
+        try:
+            self.trust_store.flush()
+        except Exception:
+            pass
 
     def restart(self) -> None:
         self.stop()
